@@ -6,11 +6,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use deplao_core::{
     AuthState, BackendEvent, ChatMessage, GroupMember, GroupRole, MentionSpan, QuotedMessage,
-    StickerItem, ThreadKind, ThreadSummary, ZaloReaction,
+    StickerItem, StickerPack, ThreadKind, ThreadSummary, ZaloReaction,
 };
+use md5::{Digest, Md5};
 use reqwest::header::{
     ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN, REFERER, SET_COOKIE, USER_AGENT,
 };
+use reqwest::multipart::{Form as MultipartForm, Part as MultipartPart};
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -42,9 +44,19 @@ pub enum ZaloClientError {
 #[derive(Debug, Clone)]
 pub struct CloudMessagePage {
     pub messages: Vec<ChatMessage>,
+    /// Danh sách `(msg_id, cli_msg_id, timestamp_ms)` để phục vụ Trả lời trích dẫn & Thả cảm xúc chính xác.
+    pub cli_ids: Vec<(String, String, i64)>,
     pub has_more: bool,
     pub next_is_old: bool,
     pub next_last_msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadedFilePending {
+    pub file_id: String,
+    pub client_file_id: u64,
+    pub checksum_hex: String,
+    pub direct_file_url: Option<String>,
 }
 
 /// Kho Cookie nhận biết tên miền (`id.zalo.me`, `jr.chat.zalo.me`, `chat.zalo.me`, `wpa.chat.zalo.me`, `.zalo.me`)
@@ -774,7 +786,7 @@ impl ZaloWebClient {
     }
 
     /// Tải danh sách Cloud cá nhân, Nhóm & Bạn bè thật từ Zalo Web kèm trạng thái Ghim, Tắt thông báo,
-    /// Biệt danh (Alias) và Đánh dấu chưa đọc.
+    /// Biệt danh (Alias), Đánh dấu chưa đọc và đầy đủ danh sách thành viên nhóm.
     pub async fn fetch_threads_from_zalo(
         &self,
         session: &PersistedZaloSession,
@@ -810,7 +822,83 @@ impl ZaloWebClient {
             pinned_messages: Vec::new(),
         });
 
-        // 1. Lấy toàn bộ danh sách Nhóm theo từng lô 50 nhóm
+        // 1. Lấy danh sách Bạn bè trước để xây dựng bảng ánh xạ tên hiển thị -> áp dụng cho cả thành viên Nhóm
+        let mut friend_name_map: HashMap<String, String> = alias_map.clone();
+        let mut friend_threads: Vec<ThreadSummary> = Vec::new();
+
+        if let Some(profile_host) = session.service_endpoint("profile") {
+            let p = json!({
+                "incInvalid": 1,
+                "page": 1,
+                "count": 200,
+                "avatar_size": 120,
+                "actiontime": 0,
+                "imei": session.imei,
+            });
+            let enc_p = encode_zalo_aes(&session.secret_key_b64, &p.to_string())?;
+            let mut url = url::Url::parse(&format!("{profile_host}/api/social/friend/getfriends"))
+                .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+            url.query_pairs_mut()
+                .append_pair("zpw_ver", &ver.to_string())
+                .append_pair("zpw_type", &tp.to_string())
+                .append_pair("params", &enc_p);
+
+            if let Ok(fr_val) = self.call_encrypted_get(session, url.as_str()).await
+                && let Some(arr) = fr_val.as_array()
+            {
+                for fr in arr.iter().take(200) {
+                    let uid = value_to_string(&fr["userId"]).unwrap_or_default();
+                    if uid.is_empty() || uid == session.uid {
+                        continue;
+                    }
+                    let dname = alias_map
+                        .get(&uid)
+                        .cloned()
+                        .or_else(|| {
+                            fr["displayName"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| {
+                            fr["zaloName"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| "Bạn bè Zalo".to_string());
+
+                    friend_name_map.insert(uid.clone(), dname.clone());
+
+                    let unread_ts = unread_ts_map.get(&uid).copied();
+                    // Liên hệ chưa có tin nhắn đặt mốc 0 để mọi cuộc trò chuyện thật đều nổi lên trên đầu!
+                    let ts_val = unread_ts.unwrap_or(0);
+                    let time_lbl = unread_ts.map(format_vn_time_label).unwrap_or_default();
+
+                    friend_threads.push(ThreadSummary {
+                        id: uid.clone(),
+                        name: dname,
+                        avatar_color: 0x10B981,
+                        avatar_url: fr["avatar"].as_str().map(str::to_owned),
+                        kind: ThreadKind::Direct {
+                            peer_id: uid.clone(),
+                            is_online: true,
+                            last_seen_label: "Đang hoạt động".into(),
+                        },
+                        last_message_preview: "Nhấn để trò chuyện".into(),
+                        last_time_label: time_lbl,
+                        last_timestamp_ms: ts_val,
+                        unread_count: u32::from(unread_ts.is_some()),
+                        is_pinned: pinned_ids.contains(&uid),
+                        is_muted: muted_ids.contains(&uid),
+                        typing_users: Vec::new(),
+                        pinned_messages: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // 2. Lấy toàn bộ danh sách Nhóm theo từng lô 50 nhóm (gom đủ cả currentMems + memVerList + memberIds)
         if let (Some(poll_host), Some(group_host)) = (
             session.service_endpoint("group_poll"),
             session.service_endpoint("group"),
@@ -837,53 +925,106 @@ impl ZaloWebClient {
                     {
                         for (gid, ginfo) in info_map {
                             let name = ginfo["name"].as_str().unwrap_or("Nhóm Zalo").to_string();
-                            let creator_id = ginfo["creatorId"].as_str().unwrap_or("");
-                            let admin_ids: Vec<&str> = ginfo["adminIds"]
+                            let creator_id = value_to_string(&ginfo["creatorId"]).unwrap_or_default();
+                            let admin_ids: HashSet<String> = ginfo["adminIds"]
                                 .as_array()
-                                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                                .map(|a| a.iter().filter_map(value_to_string).collect())
                                 .unwrap_or_default();
 
-                            let members: Vec<GroupMember> = ginfo["currentMems"]
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter()
-                                        .map(|m| {
-                                            let mid = m["id"].as_str().unwrap_or("").to_string();
-                                            let role = if mid == creator_id {
-                                                GroupRole::Owner
-                                            } else if admin_ids.contains(&mid.as_str()) {
-                                                GroupRole::Deputy
-                                            } else {
-                                                GroupRole::Member
-                                            };
-                                            let raw_mname =
-                                                m["dName"].as_str().unwrap_or("Thành viên");
-                                            let display_name = alias_map
+                            let mut seen_mids = HashSet::new();
+                            let mut members: Vec<GroupMember> = Vec::new();
+
+                            if let Some(arr) = ginfo["currentMems"].as_array() {
+                                for m in arr {
+                                    let Some(mid) = value_to_string(&m["id"]) else {
+                                        continue;
+                                    };
+                                    if !seen_mids.insert(mid.clone()) {
+                                        continue;
+                                    }
+                                    let role = if mid == creator_id {
+                                        GroupRole::Owner
+                                    } else if admin_ids.contains(&mid) {
+                                        GroupRole::Deputy
+                                    } else {
+                                        GroupRole::Member
+                                    };
+                                    let raw_mname = m["dName"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            m["zaloName"].as_str().filter(|s| !s.trim().is_empty())
+                                        });
+                                    let display_name = if mid == session.uid {
+                                        format!("{} (Bạn)", session.display_name)
+                                    } else {
+                                        friend_name_map
+                                            .get(&mid)
+                                            .cloned()
+                                            .or_else(|| raw_mname.map(str::to_owned))
+                                            .unwrap_or_else(|| "Thành viên".to_string())
+                                    };
+                                    members.push(GroupMember {
+                                        id: mid,
+                                        display_name,
+                                        role,
+                                        is_online: true,
+                                        avatar_color: 0x0068FF,
+                                    });
+                                }
+                            }
+
+                            // Bổ sung đầy đủ thành viên từ memVerList / memberIds (tránh lỗi hiển thị "0 thành viên"!)
+                            for list_key in ["memVerList", "memberIds"] {
+                                if let Some(raw_ids) = ginfo[list_key].as_array() {
+                                    for item in raw_ids {
+                                        let Some(raw_str) = value_to_string(item) else {
+                                            continue;
+                                        };
+                                        let mid = raw_str
+                                            .split('_')
+                                            .next()
+                                            .unwrap_or(&raw_str)
+                                            .to_string();
+                                        if mid.is_empty() || !seen_mids.insert(mid.clone()) {
+                                            continue;
+                                        }
+                                        let role = if mid == creator_id {
+                                            GroupRole::Owner
+                                        } else if admin_ids.contains(&mid) {
+                                            GroupRole::Deputy
+                                        } else {
+                                            GroupRole::Member
+                                        };
+                                        let display_name = if mid == session.uid {
+                                            format!("{} (Bạn)", session.display_name)
+                                        } else {
+                                            friend_name_map
                                                 .get(&mid)
                                                 .cloned()
-                                                .unwrap_or_else(|| raw_mname.to_string());
-                                            GroupMember {
-                                                id: mid,
-                                                display_name,
-                                                role,
-                                                is_online: true,
-                                                avatar_color: 0x0068FF,
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                                                .unwrap_or_else(|| "Thành viên".to_string())
+                                        };
+                                        members.push(GroupMember {
+                                            id: mid,
+                                            display_name,
+                                            role,
+                                            is_online: true,
+                                            avatar_color: 0x0068FF,
+                                        });
+                                    }
+                                }
+                            }
 
                             let my_role = if session.uid == creator_id {
                                 GroupRole::Owner
-                            } else if admin_ids.contains(&session.uid.as_str()) {
+                            } else if admin_ids.contains(&session.uid) {
                                 GroupRole::Deputy
                             } else {
                                 GroupRole::Member
                             };
 
                             let unread_ts = unread_ts_map.get(gid).copied();
-                            let ts_val = unread_ts.unwrap_or(now_ms - 5_000);
+                            let ts_val = unread_ts.unwrap_or(1);
                             let time_lbl = unread_ts.map(format_vn_time_label).unwrap_or_default();
                             let is_pinned = pinned_ids.contains(gid)
                                 || pinned_ids.contains(&format!("g{gid}"));
@@ -898,7 +1039,10 @@ impl ZaloWebClient {
                                 kind: ThreadKind::Group {
                                     members,
                                     my_role,
-                                    topic: ginfo["desc"].as_str().map(str::to_owned),
+                                    topic: ginfo["desc"]
+                                        .as_str()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(str::to_owned),
                                 },
                                 last_message_preview: "Nhóm trò chuyện".into(),
                                 last_time_label: time_lbl,
@@ -915,87 +1059,97 @@ impl ZaloWebClient {
             }
         }
 
-        // 2. Lấy danh sách Bạn bè kèm Biệt danh (Alias) & Trạng thái ghim/chưa đọc
-        if let Some(profile_host) = session.service_endpoint("profile") {
-            let p = json!({
-                "incInvalid": 1,
-                "page": 1,
-                "count": 200,
-                "avatar_size": 120,
-                "actiontime": 0,
-                "imei": session.imei,
-            });
-            let enc_p = encode_zalo_aes(&session.secret_key_b64, &p.to_string())?;
-            let mut url = url::Url::parse(&format!("{profile_host}/api/social/friend/getfriends"))
-                .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+        threads.extend(friend_threads);
+        Ok(threads)
+    }
+
+    /// Phân giải tên hiển thị thật của danh sách thành viên trong Nhóm qua `/api/social/group/members`.
+    pub async fn fetch_group_member_profiles(
+        &self,
+        session: &PersistedZaloSession,
+        member_ids: &[String],
+    ) -> HashMap<String, String> {
+        let mut resolved = HashMap::new();
+        let Some(profile_host) = session.service_endpoint("profile") else {
+            return resolved;
+        };
+
+        for chunk in member_ids.chunks(80) {
+            let mapped: Vec<String> = chunk
+                .iter()
+                .map(|id| {
+                    if id.contains('_') {
+                        id.clone()
+                    } else {
+                        format!("{id}_0")
+                    }
+                })
+                .collect();
+            let params = json!({ "friend_pversion_map": mapped });
+            let Ok(enc_p) = encode_zalo_aes(&session.secret_key_b64, &params.to_string()) else {
+                continue;
+            };
+            let Ok(mut url) = url::Url::parse(&format!("{profile_host}/api/social/group/members"))
+            else {
+                continue;
+            };
             url.query_pairs_mut()
-                .append_pair("zpw_ver", &ver.to_string())
-                .append_pair("zpw_type", &tp.to_string())
+                .append_pair("zpw_ver", &session.api_version.to_string())
+                .append_pair("zpw_type", &session.api_type.to_string())
                 .append_pair("params", &enc_p);
 
-            if let Ok(fr_val) = self.call_encrypted_get(session, url.as_str()).await
-                && let Some(arr) = fr_val.as_array()
+            if let Ok(val) = self.call_encrypted_get(session, url.as_str()).await
+                && let Some(profiles) = val["profiles"].as_object()
             {
-                for fr in arr.iter().take(200) {
-                    let uid = fr["userId"].as_str().unwrap_or("").to_string();
-                    if uid.is_empty() || uid == session.uid {
-                        continue;
+                for (raw_uid, pinfo) in profiles {
+                    let clean_uid = raw_uid.split('_').next().unwrap_or(raw_uid).to_string();
+                    if let Some(dname) = pinfo["displayName"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| pinfo["zaloName"].as_str().filter(|s| !s.trim().is_empty()))
+                    {
+                        resolved.insert(clean_uid, dname.to_string());
                     }
-                    let dname = alias_map
-                        .get(&uid)
-                        .cloned()
-                        .or_else(|| {
-                            fr["displayName"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .or_else(|| {
-                            fr["zaloName"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| "Bạn bè Zalo".to_string());
-
-                    let unread_ts = unread_ts_map.get(&uid).copied();
-                    let ts_val = unread_ts.unwrap_or(now_ms - 60_000);
-                    let time_lbl = unread_ts.map(format_vn_time_label).unwrap_or_default();
-
-                    threads.push(ThreadSummary {
-                        id: uid.clone(),
-                        name: dname,
-                        avatar_color: 0x10B981,
-                        avatar_url: fr["avatar"].as_str().map(str::to_owned),
-                        kind: ThreadKind::Direct {
-                            peer_id: uid.clone(),
-                            is_online: true,
-                            last_seen_label: "Đang hoạt động".into(),
-                        },
-                        last_message_preview: fr["status"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("Nhấn để trò chuyện")
-                            .to_string(),
-                        last_time_label: time_lbl,
-                        last_timestamp_ms: ts_val,
-                        unread_count: u32::from(unread_ts.is_some()),
-                        is_pinned: pinned_ids.contains(&uid),
-                        is_muted: muted_ids.contains(&uid),
-                        typing_users: Vec::new(),
-                        pinned_messages: Vec::new(),
-                    });
                 }
             }
         }
-
-        Ok(threads)
+        resolved
     }
 
     /// Tải một trang lịch sử tin nhắn từ dịch vụ đám mây của Zalo (`group_cloud_message`):
     /// - Hỗ trợ cả **Cloud của tôi** (`thread_id == "dm-my-cloud"` -> `isOA = 1`, `groupId = session.uid`)
-    /// - Và toàn bộ **Nhóm trò chuyện** (`/api/cm/getrecentv2` cho trang mới nhất, `/api/cm/getoldv2` khi tải tin cũ hơn).
+    /// - Và toàn bộ **Nhóm trò chuyện** (`/api/cm/getrecentv2`, tự động chuyển tiếp sang `/api/cm/getoldv2` nếu kho nóng trống!).
     pub async fn fetch_cloud_messages(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        last_msg_id: Option<&str>,
+        is_old: bool,
+    ) -> Result<CloudMessagePage, ZaloClientError> {
+        let first_page = self
+            .fetch_cloud_messages_single_step(session, thread_id, last_msg_id, is_old)
+            .await?;
+
+        // Nếu trang getrecentv2 trống nhưng máy chủ báo còn tin trong kho cũ (isOld == 1 hoặc hasMore == 1),
+        // tự động nối sang getoldv2 ngay lập tức để nhóm không bao giờ bị hiển thị trống!
+        if !is_old
+            && first_page.messages.is_empty()
+            && (first_page.next_is_old || first_page.has_more)
+        {
+            return self
+                .fetch_cloud_messages_single_step(
+                    session,
+                    thread_id,
+                    first_page.next_last_msg_id.as_deref(),
+                    true,
+                )
+                .await;
+        }
+
+        Ok(first_page)
+    }
+
+    async fn fetch_cloud_messages_single_step(
         &self,
         session: &PersistedZaloSession,
         thread_id: &str,
@@ -1049,17 +1203,21 @@ impl ZaloWebClient {
         };
 
         let is_group_parse = !is_my_cloud;
-        let mut messages: Vec<ChatMessage> = data_obj["groupMsgs"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|raw| {
-                        parse_zalo_raw_message(raw, is_group_parse, &session.uid, Some(thread_id))
-                            .map(|item| item.message)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut messages: Vec<ChatMessage> = Vec::new();
+        let mut cli_ids: Vec<(String, String, i64)> = Vec::new();
+
+        if let Some(arr) = data_obj["groupMsgs"].as_array() {
+            for raw in arr {
+                if let Some(item) =
+                    parse_zalo_raw_message(raw, is_group_parse, &session.uid, Some(thread_id))
+                {
+                    if let Some(cid) = item.cli_msg_id {
+                        cli_ids.push((item.message.id.clone(), cid, item.message.timestamp_ms));
+                    }
+                    messages.push(item.message);
+                }
+            }
+        }
 
         messages.sort_by_key(|m| m.timestamp_ms);
 
@@ -1069,6 +1227,7 @@ impl ZaloWebClient {
 
         Ok(CloudMessagePage {
             messages,
+            cli_ids,
             has_more,
             next_is_old,
             next_last_msg_id,
@@ -1084,6 +1243,125 @@ impl ZaloWebClient {
             .send()
             .await?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Tải bộ nhãn dán Sticker thật từ máy chủ gợi ý của Zalo để đảm bảo 100% `stickerId` hợp lệ khi gửi.
+    pub async fn fetch_live_sticker_packs(
+        &self,
+        session: &PersistedZaloSession,
+    ) -> Vec<StickerPack> {
+        let Some(sticker_host) = session.service_endpoint("sticker") else {
+            return Vec::new();
+        };
+        let categories = [
+            ("Xin chào & Thân thiện", "👋", "xin chào", 0xF59E0B_u32),
+            ("Công việc & Đồng ý", "👍", "ok cảm ơn", 0x0068FF_u32),
+            ("Vui vẻ & Hài hước", "😄", "haha vui", 0x10B981_u32),
+        ];
+
+        let mut packs = Vec::new();
+        for (idx, (pack_title, icon_emj, keyword, accent)) in categories.into_iter().enumerate() {
+            let p = json!({
+                "keyword": keyword,
+                "gif": 1,
+                "guggy": 0,
+                "imei": session.imei,
+            });
+            let Ok(enc_p) = encode_zalo_aes(&session.secret_key_b64, &p.to_string()) else {
+                continue;
+            };
+            let Ok(mut suggest_url) = url::Url::parse(&format!(
+                "{sticker_host}/api/message/sticker/suggest/stickers"
+            )) else {
+                continue;
+            };
+            suggest_url
+                .query_pairs_mut()
+                .append_pair("zpw_ver", &session.api_version.to_string())
+                .append_pair("zpw_type", &session.api_type.to_string())
+                .append_pair("params", &enc_p);
+
+            let Ok(sugg_val) = self.call_encrypted_get(session, suggest_url.as_str()).await else {
+                continue;
+            };
+            let Some(sugg_arr) = sugg_val["sugg_sticker"].as_array() else {
+                continue;
+            };
+
+            let mut items = Vec::new();
+            for st_raw in sugg_arr.iter().take(6) {
+                let sid = value_to_i64(&st_raw["sticker_id"])
+                    .or_else(|| value_to_i64(&st_raw["id"]))
+                    .unwrap_or(0) as u32;
+                if sid == 0 {
+                    continue;
+                }
+                let detail = self.fetch_single_sticker_detail(session, sticker_host, sid).await;
+                let (cate_id, st_type, text_lbl, sprite_url) = detail.unwrap_or_else(|| {
+                    (
+                        value_to_i64(&st_raw["cate_id"]).unwrap_or(1) as u32,
+                        value_to_i64(&st_raw["type"]).unwrap_or(7) as u32,
+                        keyword.to_string(),
+                        None,
+                    )
+                });
+                if cate_id == 0 {
+                    continue;
+                }
+                items.push(StickerItem {
+                    sticker_id: sid,
+                    cate_id,
+                    sticker_type: st_type.max(1),
+                    pack_name: pack_title.to_string(),
+                    label: text_lbl,
+                    emoji_art: icon_emj.to_string(),
+                    accent_color: accent,
+                    sprite_url,
+                });
+            }
+
+            if !items.is_empty() {
+                packs.push(StickerPack {
+                    cate_id: (idx as u32) + 1,
+                    name: pack_title.to_string(),
+                    icon_emoji: icon_emj.to_string(),
+                    stickers: items,
+                });
+            }
+        }
+        packs
+    }
+
+    async fn fetch_single_sticker_detail(
+        &self,
+        session: &PersistedZaloSession,
+        sticker_host: &str,
+        sticker_id: u32,
+    ) -> Option<(u32, u32, String, Option<String>)> {
+        let enc = encode_zalo_aes(
+            &session.secret_key_b64,
+            &json!({ "sid": sticker_id }).to_string(),
+        )
+        .ok()?;
+        let mut url =
+            url::Url::parse(&format!("{sticker_host}/api/message/sticker/sticker_detail")).ok()?;
+        url.query_pairs_mut()
+            .append_pair("zpw_ver", &session.api_version.to_string())
+            .append_pair("zpw_type", &session.api_type.to_string())
+            .append_pair("params", &enc);
+        let d = self.call_encrypted_get(session, url.as_str()).await.ok()?;
+        let cate_id = value_to_i64(&d["cateId"]).unwrap_or(0) as u32;
+        let st_type = value_to_i64(&d["type"]).unwrap_or(7) as u32;
+        let label = d["text"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Nhãn dán Zalo")
+            .to_string();
+        let sprite_url = d["stickerUrl"]
+            .as_str()
+            .or_else(|| d["stickerSpriteUrl"].as_str())
+            .map(str::to_owned);
+        Some((cate_id, st_type, label, sprite_url))
     }
 
     async fn fetch_pinned_conversation_ids(&self, session: &PersistedZaloSession) -> HashSet<String> {
@@ -1110,7 +1388,11 @@ impl ZaloWebClient {
         {
             for item in arr {
                 if let Some(id) = value_to_string(item) {
-                    let clean = id.strip_prefix('g').unwrap_or(&id).to_string();
+                    let clean = id
+                        .strip_prefix('g')
+                        .or_else(|| id.strip_prefix('u'))
+                        .unwrap_or(&id)
+                        .to_string();
                     out.insert(clean);
                     out.insert(id);
                 }
@@ -1143,7 +1425,11 @@ impl ZaloWebClient {
                 if let Some(arr) = val[key].as_array() {
                     for entry in arr {
                         if let Some(id) = value_to_string(&entry["id"]) {
-                            let clean = id.strip_prefix('g').unwrap_or(&id).to_string();
+                            let clean = id
+                                .strip_prefix('g')
+                                .or_else(|| id.strip_prefix('u'))
+                                .unwrap_or(&id)
+                                .to_string();
                             out.insert(clean);
                             out.insert(id);
                         }
@@ -1227,7 +1513,9 @@ impl ZaloWebClient {
         out
     }
 
-    /// Gửi tin nhắn văn bản (tự định tuyến 1-1 / Nhóm / Reply Quote / `@mention`).
+    /// Gửi tin nhắn văn bản (tự định tuyến 1-1 / Nhóm / Reply Quote chuẩn `cliMsgId` + `qmsgAttach` / `@mention`).
+    /// Trả về `(msg_id, cli_msg_id)`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_text_message(
         &self,
         session: &PersistedZaloSession,
@@ -1236,7 +1524,8 @@ impl ZaloWebClient {
         text: &str,
         mentions: &[MentionSpan],
         quote: Option<&QuotedMessage>,
-    ) -> Result<String, ZaloClientError> {
+        quote_meta: Option<(&str, i64)>,
+    ) -> Result<(String, String), ZaloClientError> {
         let client_id = now_unix_ms();
         let ver = session.api_version;
         let tp = session.api_type;
@@ -1272,18 +1561,37 @@ impl ZaloWebClient {
             };
 
             if let Some(q) = quote {
+                let (q_cli_id, q_ts) =
+                    quote_meta.unwrap_or((q.msg_id.as_str(), client_id as i64));
+                let q_owner = if q.sender_id.is_empty() || q.sender_id == "u-self" {
+                    session.uid.as_str()
+                } else {
+                    q.sender_id.as_str()
+                };
+                let default_attach = json!({
+                    "properties": {
+                        "color": 0,
+                        "size": 0,
+                        "type": 0,
+                        "subType": 0,
+                        "ext": "{\"shouldParseLinkOrContact\":0}"
+                    }
+                })
+                .to_string();
+
                 let mut obj = json!({
                     "grid": target_id,
                     "message": text,
                     "clientId": client_id,
                     "visibility": 0,
                     "ttl": 0,
-                    "qmsgOwner": q.sender_id,
+                    "qmsgOwner": q_owner,
                     "qmsgId": q.msg_id,
-                    "qmsgCliId": q.msg_id,
+                    "qmsgCliId": q_cli_id,
                     "qmsgType": 1,
-                    "qmsgTs": client_id.to_string(),
+                    "qmsgTs": q_ts,
                     "qmsg": q.snippet,
+                    "qmsgAttach": default_attach,
                     "qmsgTTL": 0,
                 });
                 if let Some(mi) = mention_info {
@@ -1322,6 +1630,13 @@ impl ZaloWebClient {
                 .service_endpoint("chat")
                 .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint chat".into()))?;
             if let Some(q) = quote {
+                let (q_cli_id, q_ts) =
+                    quote_meta.unwrap_or((q.msg_id.as_str(), client_id as i64));
+                let q_owner = if q.sender_id.is_empty() || q.sender_id == "u-self" {
+                    session.uid.as_str()
+                } else {
+                    q.sender_id.as_str()
+                };
                 (
                     format!("{chat_host}/api/message/quote?nretry=0&zpw_ver={ver}&zpw_type={tp}"),
                     json!({
@@ -1330,11 +1645,11 @@ impl ZaloWebClient {
                         "clientId": client_id,
                         "imei": session.imei,
                         "ttl": 0,
-                        "qmsgOwner": q.sender_id,
+                        "qmsgOwner": q_owner,
                         "qmsgId": q.msg_id,
-                        "qmsgCliId": q.msg_id,
+                        "qmsgCliId": q_cli_id,
                         "qmsgType": 1,
-                        "qmsgTs": client_id.to_string(),
+                        "qmsgTs": q_ts,
                         "qmsg": q.snippet,
                         "qmsgTTL": 0,
                     }),
@@ -1356,21 +1671,314 @@ impl ZaloWebClient {
         let data = self
             .call_encrypted_post_form(session, &endpoint_url, &payload)
             .await?;
-        let msg_id = data["msgId"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| data["msgId"].as_u64().map(|n| n.to_string()))
-            .unwrap_or_else(|| client_id.to_string());
-        Ok(msg_id)
+        let msg_id = value_to_string(&data["msgId"]).unwrap_or_else(|| client_id.to_string());
+        Ok((msg_id, client_id.to_string()))
     }
 
-    /// Gửi biểu tượng cảm xúc (Reaction) chuẩn giao thức Zalo Web.
+    /// Tải ảnh lên máy chủ Zalo (`photo_original/upload`) và gửi trực tiếp vào hội thoại (`photo_original/send`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_and_send_photo(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        is_group: bool,
+        file_name: &str,
+        width: u32,
+        height: u32,
+        png_bytes: Vec<u8>,
+        caption: Option<&str>,
+    ) -> Result<(String, String, Option<String>), ZaloClientError> {
+        let file_host = session
+            .service_endpoint("file")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint file".into()))?;
+        let ver = session.api_version;
+        let tp = session.api_type;
+        let target_id = if thread_id == "dm-my-cloud" {
+            session.uid.as_str()
+        } else {
+            thread_id
+        };
+        let scope = if is_group { "group" } else { "message" };
+        let type_param = if is_group { "11" } else { "2" };
+        let client_id = now_unix_ms();
+        let total_size = png_bytes.len();
+        let safe_name = if file_name.trim().is_empty() {
+            "image.png"
+        } else {
+            file_name.trim()
+        };
+
+        let mut upload_params = json!({
+            "totalChunk": 1,
+            "fileName": safe_name,
+            "clientId": client_id,
+            "totalSize": total_size,
+            "imei": session.imei,
+            "isE2EE": 0,
+            "jxl": 0,
+            "chunkId": 1,
+        });
+        if is_group {
+            upload_params["grid"] = json!(target_id);
+        } else {
+            upload_params["toid"] = json!(target_id);
+        }
+
+        let enc_up = encode_zalo_aes(&session.secret_key_b64, &upload_params.to_string())?;
+        let mut up_url =
+            url::Url::parse(&format!("{file_host}/api/{scope}/photo_original/upload"))
+                .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+        up_url
+            .query_pairs_mut()
+            .append_pair("zpw_ver", &ver.to_string())
+            .append_pair("zpw_type", &tp.to_string())
+            .append_pair("type", type_param)
+            .append_pair("params", &enc_up);
+
+        let part = MultipartPart::bytes(png_bytes)
+            .file_name(safe_name.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+        let form = MultipartForm::new().part("chunkContent", part);
+
+        let up_str = up_url.to_string();
+        let mut hdrs = self.headers_for(&up_str, "https://chat.zalo.me/", Some("https://chat.zalo.me"));
+        hdrs.remove(CONTENT_TYPE);
+        let up_resp = self
+            .http
+            .post(up_url)
+            .headers(hdrs)
+            .multipart(form)
+            .send()
+            .await?;
+        let up_outer: Value = up_resp.json().await?;
+        let up_data = self.unwrap_encrypted_envelope(session, &up_outer)?;
+
+        let photo_id = value_to_string(&up_data["photoId"])
+            .ok_or_else(|| ZaloClientError::Protocol("Máy chủ không trả về photoId".into()))?;
+        let normal_url = up_data["normalUrl"].as_str().unwrap_or("").to_string();
+        let hd_url = up_data["hdUrl"].as_str().unwrap_or(&normal_url).to_string();
+        let thumb_url = up_data["thumbUrl"]
+            .as_str()
+            .unwrap_or(&normal_url)
+            .to_string();
+
+        let send_client_id = client_id + 1;
+        let mut send_params = json!({
+            "photoId": photo_id,
+            "clientId": send_client_id.to_string(),
+            "desc": caption.unwrap_or(""),
+            "width": width,
+            "height": height,
+            "rawUrl": normal_url,
+            "hdUrl": hd_url,
+            "thumbUrl": thumb_url,
+            "hdSize": total_size.to_string(),
+            "zsource": -1,
+            "ttl": 0,
+            "jcp": "{\"convertible\":\"jxl\"}",
+        });
+        if is_group {
+            send_params["grid"] = json!(target_id);
+            send_params["oriUrl"] = json!(normal_url);
+        } else {
+            send_params["toid"] = json!(target_id);
+            send_params["normalUrl"] = json!(normal_url);
+        }
+
+        let send_url = format!(
+            "{file_host}/api/{scope}/photo_original/send?zpw_ver={ver}&zpw_type={tp}&nretry=0"
+        );
+        let send_res = self
+            .call_encrypted_post_form(session, &send_url, &send_params)
+            .await?;
+        let msg_id =
+            value_to_string(&send_res["msgId"]).unwrap_or_else(|| send_client_id.to_string());
+        let remote_opt = (!normal_url.is_empty()).then_some(normal_url);
+        Ok((msg_id, send_client_id.to_string(), remote_opt))
+    }
+
+    /// Tải các mảnh (chunk 2 MB) của tệp đính kèm lên dịch vụ `asyncfile/upload` của Zalo.
+    pub async fn upload_file_chunks(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        is_group: bool,
+        file_name: &str,
+        raw_bytes: &[u8],
+    ) -> Result<UploadedFilePending, ZaloClientError> {
+        let file_host = session
+            .service_endpoint("file")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint file".into()))?;
+        let ver = session.api_version;
+        let tp = session.api_type;
+        let target_id = if thread_id == "dm-my-cloud" {
+            session.uid.as_str()
+        } else {
+            thread_id
+        };
+        let scope = if is_group { "group" } else { "message" };
+        let type_param = if is_group { "11" } else { "2" };
+
+        const CHUNK_SIZE: usize = 2 * 1024 * 1024;
+        let total_size = raw_bytes.len();
+        let total_chunks = total_size.div_ceil(CHUNK_SIZE).max(1);
+        let client_id = now_unix_ms();
+
+        let mut md5_hasher = Md5::new();
+        md5_hasher.update(raw_bytes);
+        let checksum_hex: String = md5_hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let mut last_file_id = String::new();
+        let mut last_client_file_id = client_id;
+        let mut direct_url: Option<String> = None;
+
+        for (idx, chunk) in raw_bytes.chunks(CHUNK_SIZE).enumerate() {
+            let chunk_id = idx + 1;
+            let mut p = json!({
+                "totalChunk": total_chunks,
+                "fileName": file_name,
+                "clientId": client_id,
+                "totalSize": total_size,
+                "imei": session.imei,
+                "isE2EE": 0,
+                "jxl": 0,
+                "chunkId": chunk_id,
+            });
+            if is_group {
+                p["grid"] = json!(target_id);
+            } else {
+                p["toid"] = json!(target_id);
+            }
+
+            let enc = encode_zalo_aes(&session.secret_key_b64, &p.to_string())?;
+            let mut up_url =
+                url::Url::parse(&format!("{file_host}/api/{scope}/asyncfile/upload"))
+                    .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+            up_url
+                .query_pairs_mut()
+                .append_pair("zpw_ver", &ver.to_string())
+                .append_pair("zpw_type", &tp.to_string())
+                .append_pair("type", type_param)
+                .append_pair("params", &enc);
+
+            let part = MultipartPart::bytes(chunk.to_vec())
+                .file_name(file_name.to_string())
+                .mime_str("application/octet-stream")
+                .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+            let form = MultipartForm::new().part("chunkContent", part);
+
+            let up_str = up_url.to_string();
+            let mut hdrs =
+                self.headers_for(&up_str, "https://chat.zalo.me/", Some("https://chat.zalo.me"));
+            hdrs.remove(CONTENT_TYPE);
+            let resp = self
+                .http
+                .post(up_url)
+                .headers(hdrs)
+                .multipart(form)
+                .send()
+                .await?;
+            let outer: Value = resp.json().await?;
+            let res_data = self.unwrap_encrypted_envelope(session, &outer)?;
+
+            if let Some(fid) = value_to_string(&res_data["fileId"]).filter(|s| s != "-1") {
+                last_file_id = fid;
+            }
+            if let Some(cfid) = value_to_i64(&res_data["clientFileId"]) {
+                last_client_file_id = cfid as u64;
+            }
+            if let Some(u) = res_data["fileUrl"]
+                .as_str()
+                .or_else(|| res_data["url"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                direct_url = Some(u.to_string());
+            }
+        }
+
+        if last_file_id.is_empty() {
+            return Err(ZaloClientError::Protocol(
+                "Máy chủ Zalo không trả về fileId sau khi tải tệp lên".into(),
+            ));
+        }
+
+        Ok(UploadedFilePending {
+            file_id: last_file_id,
+            client_file_id: last_client_file_id,
+            checksum_hex,
+            direct_file_url: direct_url,
+        })
+    }
+
+    /// Hoàn tất gửi thông điệp tệp đính kèm (`asyncfile/msg`) sau khi nhận `fileUrl`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_uploaded_file_message(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        is_group: bool,
+        file_id: &str,
+        file_url: &str,
+        file_name: &str,
+        extension: &str,
+        total_size: u64,
+        client_file_id: u64,
+        checksum_hex: &str,
+    ) -> Result<(String, String), ZaloClientError> {
+        let file_host = session
+            .service_endpoint("file")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint file".into()))?;
+        let ver = session.api_version;
+        let tp = session.api_type;
+        let target_id = if thread_id == "dm-my-cloud" {
+            session.uid.as_str()
+        } else {
+            thread_id
+        };
+        let scope = if is_group { "group" } else { "message" };
+
+        let mut p = json!({
+            "fileId": file_id,
+            "checksum": checksum_hex,
+            "checksumSha": "",
+            "extention": extension.to_ascii_lowercase(),
+            "totalSize": total_size,
+            "fileName": file_name,
+            "clientId": client_file_id,
+            "fType": 1,
+            "fileCount": 0,
+            "fdata": "{}",
+            "fileUrl": file_url,
+            "zsource": -1,
+            "ttl": 0,
+        });
+        if is_group {
+            p["grid"] = json!(target_id);
+        } else {
+            p["toid"] = json!(target_id);
+        }
+
+        let send_url =
+            format!("{file_host}/api/{scope}/asyncfile/msg?zpw_ver={ver}&zpw_type={tp}&nretry=0");
+        let data = self.call_encrypted_post_form(session, &send_url, &p).await?;
+        let msg_id =
+            value_to_string(&data["msgId"]).unwrap_or_else(|| client_file_id.to_string());
+        Ok((msg_id, client_file_id.to_string()))
+    }
+
+    /// Gửi biểu tượng cảm xúc (Reaction) chuẩn giao thức Zalo Web (sử dụng đúng cả `gMsgID` và `cMsgID`).
     pub async fn send_reaction(
         &self,
         session: &PersistedZaloSession,
         thread_id: &str,
         is_group: bool,
         msg_id: &str,
+        cli_msg_id: Option<&str>,
         reaction: ZaloReaction,
     ) -> Result<(), ZaloClientError> {
         let host = session
@@ -1388,11 +1996,15 @@ impl ZaloWebClient {
             ZaloReaction::Angry => (":-h", 20),
         };
 
-        let numeric_id = msg_id.parse::<i64>().unwrap_or(0);
+        let g_id = msg_id.parse::<i64>().unwrap_or(0);
+        let c_id = cli_msg_id
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(g_id);
+
         let inner_msg = json!({
             "rMsg": [{
-                "gMsgID": numeric_id,
-                "cMsgID": numeric_id,
+                "gMsgID": g_id,
+                "cMsgID": c_id,
                 "msgType": 1
             }],
             "rIcon": r_icon,
@@ -1431,14 +2043,14 @@ impl ZaloWebClient {
         Ok(())
     }
 
-    /// Gửi nhãn dán Sticker trên giao thức Zalo Web.
+    /// Gửi nhãn dán Sticker trên giao thức Zalo Web. Trả về `(msg_id, cli_msg_id)`.
     pub async fn send_sticker(
         &self,
         session: &PersistedZaloSession,
         thread_id: &str,
         is_group: bool,
         sticker: &StickerItem,
-    ) -> Result<String, ZaloClientError> {
+    ) -> Result<(String, String), ZaloClientError> {
         let client_id = now_unix_ms();
         let ver = session.api_version;
         let tp = session.api_type;
@@ -1456,7 +2068,7 @@ impl ZaloWebClient {
                 json!({
                     "stickerId": sticker.sticker_id,
                     "cateId": sticker.cate_id,
-                    "type": 7,
+                    "type": sticker.sticker_type.max(1),
                     "clientId": client_id,
                     "imei": session.imei,
                     "zsource": 101,
@@ -1472,7 +2084,7 @@ impl ZaloWebClient {
                 json!({
                     "stickerId": sticker.sticker_id,
                     "cateId": sticker.cate_id,
-                    "type": 7,
+                    "type": sticker.sticker_type.max(1),
                     "clientId": client_id,
                     "imei": session.imei,
                     "zsource": 101,
@@ -1482,10 +2094,195 @@ impl ZaloWebClient {
         };
 
         let data = self.call_encrypted_post_form(session, &url, &payload).await?;
-        Ok(data["msgId"]
-            .as_u64()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| client_id.to_string()))
+        let msg_id = value_to_string(&data["msgId"]).unwrap_or_else(|| client_id.to_string());
+        Ok((msg_id, client_id.to_string()))
+    }
+
+    /// Ghim hoặc bỏ ghim hội thoại đồng bộ trực tiếp lên máy chủ Zalo (`/api/pinconvers/updatev2`).
+    pub async fn set_pinned_conversation(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        is_group: bool,
+        pinned: bool,
+    ) -> Result<(), ZaloClientError> {
+        if thread_id == "dm-my-cloud" {
+            return Ok(());
+        }
+        let host = session.service_endpoint("conversation").ok_or_else(|| {
+            ZaloClientError::Protocol("Thiếu service endpoint conversation".into())
+        })?;
+        let prefixed = if is_group {
+            format!("g{}", thread_id.strip_prefix('g').unwrap_or(thread_id))
+        } else {
+            format!("u{}", thread_id.strip_prefix('u').unwrap_or(thread_id))
+        };
+        let url = format!(
+            "{host}/api/pinconvers/updatev2?zpw_ver={}&zpw_type={}",
+            session.api_version, session.api_type
+        );
+        let payload = json!({
+            "actionType": if pinned { 1 } else { 2 },
+            "conversations": [prefixed],
+        });
+        let _ = self.call_encrypted_post_form(session, &url, &payload).await?;
+        Ok(())
+    }
+
+    /// Tắt hoặc bật thông báo hội thoại trên máy chủ Zalo (`/api/social/profile/setmute`).
+    pub async fn set_mute_conversation(
+        &self,
+        session: &PersistedZaloSession,
+        thread_id: &str,
+        is_group: bool,
+        muted: bool,
+    ) -> Result<(), ZaloClientError> {
+        if thread_id == "dm-my-cloud" {
+            return Ok(());
+        }
+        let host = session
+            .service_endpoint("profile")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint profile".into()))?;
+        let url = format!(
+            "{host}/api/social/profile/setmute?zpw_ver={}&zpw_type={}",
+            session.api_version, session.api_type
+        );
+        let payload = json!({
+            "toid": thread_id,
+            "duration": -1,
+            "action": if muted { 1 } else { 3 },
+            "startTime": now_unix_ms() / 1000,
+            "muteType": if is_group { 2 } else { 1 },
+            "imei": session.imei,
+        });
+        let _ = self.call_encrypted_post_form(session, &url, &payload).await?;
+        Ok(())
+    }
+
+    /// Tạo nhóm trò chuyện thật trên máy chủ Zalo (`/api/group/create/v2`). Trả về `groupId` mới.
+    pub async fn create_remote_group(
+        &self,
+        session: &PersistedZaloSession,
+        group_name: &str,
+        member_uids: &[String],
+    ) -> Result<String, ZaloClientError> {
+        let host = session
+            .service_endpoint("group")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint group".into()))?;
+        let types: Vec<i32> = member_uids.iter().map(|_| -1).collect();
+        let params = json!({
+            "clientId": now_unix_ms(),
+            "gname": group_name,
+            "gdesc": Value::Null,
+            "members": member_uids,
+            "membersTypes": types,
+            "nameChanged": i32::from(!group_name.trim().is_empty()),
+            "createLink": 1,
+            "clientLang": "vi",
+            "imei": session.imei,
+            "zsource": 601,
+        });
+        let enc = encode_zalo_aes(&session.secret_key_b64, &params.to_string())?;
+        let mut url = url::Url::parse(&format!("{host}/api/group/create/v2"))
+            .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("zpw_ver", &session.api_version.to_string())
+            .append_pair("zpw_type", &session.api_type.to_string())
+            .append_pair("params", &enc);
+
+        let url_str = url.to_string();
+        let resp = self
+            .http
+            .post(url)
+            .headers(self.headers_for(
+                &url_str,
+                "https://chat.zalo.me/",
+                Some("https://chat.zalo.me"),
+            ))
+            .body(String::new())
+            .send()
+            .await?;
+        let outer: Value = resp.json().await?;
+        let data = self.unwrap_encrypted_envelope(session, &outer)?;
+        value_to_string(&data["groupId"])
+            .ok_or_else(|| ZaloClientError::Protocol("Không nhận được groupId khi tạo nhóm".into()))
+    }
+
+    /// Mời thêm thành viên vào Nhóm trên máy chủ Zalo (`/api/group/invite/v2`).
+    pub async fn invite_users_to_group(
+        &self,
+        session: &PersistedZaloSession,
+        group_id: &str,
+        member_uids: &[String],
+    ) -> Result<(), ZaloClientError> {
+        let host = session
+            .service_endpoint("group")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint group".into()))?;
+        let url = format!(
+            "{host}/api/group/invite/v2?zpw_ver={}&zpw_type={}",
+            session.api_version, session.api_type
+        );
+        let types: Vec<i32> = member_uids.iter().map(|_| -1).collect();
+        let payload = json!({
+            "grid": group_id,
+            "members": member_uids,
+            "memberTypes": types,
+            "imei": session.imei,
+            "clientLang": "vi",
+        });
+        let _ = self.call_encrypted_post_form(session, &url, &payload).await?;
+        Ok(())
+    }
+
+    /// Mời thành viên rời khỏi Nhóm trên máy chủ Zalo (`/api/group/kickout`).
+    pub async fn kick_user_from_group(
+        &self,
+        session: &PersistedZaloSession,
+        group_id: &str,
+        member_uid: &str,
+    ) -> Result<(), ZaloClientError> {
+        let host = session
+            .service_endpoint("group")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint group".into()))?;
+        let url = format!(
+            "{host}/api/group/kickout?zpw_ver={}&zpw_type={}",
+            session.api_version, session.api_type
+        );
+        let payload = json!({
+            "grid": group_id,
+            "members": [member_uid],
+            "imei": session.imei,
+        });
+        let _ = self.call_encrypted_post_form(session, &url, &payload).await?;
+        Ok(())
+    }
+
+    /// Bổ nhiệm hoặc gỡ quyền Phó nhóm (`/api/group/admins/add` hoặc `/api/group/admins/remove`).
+    pub async fn set_group_deputy(
+        &self,
+        session: &PersistedZaloSession,
+        group_id: &str,
+        member_uid: &str,
+        is_deputy: bool,
+    ) -> Result<(), ZaloClientError> {
+        let host = session
+            .service_endpoint("group")
+            .ok_or_else(|| ZaloClientError::Protocol("Thiếu service endpoint group".into()))?;
+        let action = if is_deputy { "add" } else { "remove" };
+        let payload = json!({
+            "grid": group_id,
+            "members": [member_uid],
+            "imei": session.imei,
+        });
+        let enc = encode_zalo_aes(&session.secret_key_b64, &payload.to_string())?;
+        let mut url = url::Url::parse(&format!("{host}/api/group/admins/{action}"))
+            .map_err(|e| ZaloClientError::Protocol(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("zpw_ver", &session.api_version.to_string())
+            .append_pair("zpw_type", &session.api_type.to_string())
+            .append_pair("params", &enc);
+        let _ = self.call_encrypted_get(session, url.as_str()).await?;
+        Ok(())
     }
 
     async fn call_encrypted_get(

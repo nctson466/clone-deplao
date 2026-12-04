@@ -16,6 +16,7 @@ pub fn view_nav_rail(app: &DepLaoApp) -> Element<'_, Message> {
                 .display_name
                 .split_whitespace()
                 .filter_map(|w| w.chars().next())
+                .filter(|c| c.is_alphanumeric())
                 .collect();
             if parts.len() >= 2 {
                 format!(
@@ -24,7 +25,17 @@ pub fn view_nav_rail(app: &DepLaoApp) -> Element<'_, Message> {
                     parts[parts.len() - 1].to_uppercase()
                 )
             } else {
-                "ZL".to_string()
+                let short: String = u
+                    .display_name
+                    .chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .take(2)
+                    .collect();
+                if short.is_empty() {
+                    "ZL".to_string()
+                } else {
+                    short.to_uppercase()
+                }
             }
         })
         .unwrap_or_else(|| "ZL".to_string());

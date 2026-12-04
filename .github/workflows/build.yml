@@ -92,14 +92,13 @@ jobs:
 
           Ứng dụng **Zalo Desktop cá nhân** viết thuần bằng **Rust (`iced 0.14` + `tokio` + `rusqlite`)**, thiết kế theo bố cục **4 vùng chuẩn Zalo PC (Dark Mode)** gọn gàng, trực quan và siêu nhẹ.
 
-          ### Tính năng chính
-          - **Bố cục 4 vùng chuẩn Zalo PC**:
-            - **Thanh điều hướng trái (`64px`)**: Ảnh đại diện trực tuyến, *Tin nhắn* (kèm huy hiệu số tin chưa đọc), *Danh bạ*, *Cloud của tôi*, *Đánh dấu ghim* và *Cài đặt*.
-            - **Danh sách hội thoại (`340px`)**: Tìm kiếm tiếng Việt có dấu / không dấu tức thì (`Ctrl + K`), lọc gạch chân *Tất cả* | *Chưa đọc* + *Phân loại: Nhóm*.
-            - **Không gian trò chuyện chính**: Gom cụm bong bóng theo người gửi liên tiếp, khối trả lời trích dẫn (*Reply*) thanh dọc xanh, gợi ý nhắc tên `@mention` / `@All`, ghim tin nhắn, thả **6 biểu tượng cảm xúc nổi** (`❤️ 👍 😆 😮 😢 😡`), nhãn dán *Sticker*, gửi tệp & ảnh, xem ảnh phóng to *Lightbox*, dán ảnh chụp màn hình từ Clipboard, và khung soạn thảo 2 tầng tự chuyển đổi nút **Thích nhanh (`👍`)** / **`GỬI`**.
-            - **Cột Thông tin hội thoại (`320px`, `Ctrl + I`)**: 4 nút tròn thao tác nhanh, quản lý phân quyền *Trưởng nhóm / Phó nhóm*, lưới *Ảnh / Video*, *File* và *Bảng ghim*.
-          - **Đăng nhập Mã QR & Bảo vệ tài khoản**: Hỗ trợ quét mã QR trực tiếp với máy chủ Zalo hoặc dùng thử ngay ở chế độ *Dữ liệu mẫu*, tự động tạm ngắt an toàn khi phát hiện mở trùng phiên trên trình duyệt khác.
-          - **Tương thích tự nhiên trên Windows 10 / 11**: Chạy trực tiếp một tệp `.exe` độc lập duy nhất, tương thích sẵn với font hệ thống `Segoe UI` và bộ gõ **UniKey / EVKey**.
+          ### Cập nhật nổi bật trong bản `v0.1.3` (Sửa toàn diện lỗi Tài khoản Zalo thật)
+          - **Sắp xếp & lọc danh sách hội thoại chuẩn Zalo PC**: Cuộc trò chuyện có tin nhắn thật và hội thoại đã ghim (`u<uid>` & `g<gid>`) luôn xếp trên cùng; ẩn các liên hệ bạn bè chưa từng nhắn tin khỏi tab *Tất cả* (vẫn tìm thấy ngay trong *Danh bạ* và *Tìm kiếm*), chấm dứt lỗi tin nhắn thật bị trôi dưới 200 bạn bè hoặc bị ghi đè bởi tiểu sử cá nhân.
+          - **Đồng bộ lịch sử nhóm cũ & Phân trang mượt mà**: Tự động nối chuỗi `/api/cm/getrecentv2` -> `/api/cm/getoldv2` cho các nhóm >24h chưa nhắn, sửa nút *"Xem thêm tin nhắn cũ hơn"* hoạt động ngay cả khi nhóm trống và tải nối tiếp không bị hụt tin ở giữa.
+          - **Hiển thị đúng số thành viên & tên người gửi trong Nhóm**: Đọc đầy đủ `memVerList` + gọi `/api/social/group/members` để giải mã tên thật và tự động cập nhật ngược tên người gửi cho lịch sử tin nhắn nhóm trong SQLite.
+          - **Trả lời trích dẫn (Reply) & Thả cảm xúc (Reaction) thật**: Lưu bảng ánh xạ `msg_meta (msgId, cliMsgId, ts)` và nâng cấp ID tin vừa gửi (`MessageIdUpgraded`), truyền đầy đủ `qmsgCliId`, `qmsgAttach` và `cMsgID` lên máy chủ Zalo.
+          - **Gửi Ảnh, Dán ảnh chụp màn hình (`Ctrl + V`) & Gửi File thật**: Tải ảnh thật lên `/photo_original/upload` và chia mảnh tệp 2 MB lên `/asyncfile/upload` + nhận tín hiệu hoàn tất WebSocket `cmd 601 (file_done)`. Sửa lỗi tự sinh ảnh mẫu khi Clipboard trống.
+          - **Nhãn dán Sticker, Ghim, Tắt thông báo, Tạo Nhóm & Quản lý thành viên thật**: Tải bộ Sticker thật từ máy chủ Zalo (`suggest/stickers` + `sticker_detail`), đồng bộ trực tuyến thao tác Ghim / Tắt thông báo / Tạo nhóm thật (danh sách chọn bạn bè cuộn mượt) / Thêm-Mời ra-Phó nhóm, và tự ngắt dòng cho đường link URL dài.
 
           ### Tải về & Sử dụng
           | Nền tảng | Tệp tải về | Ghi chú |

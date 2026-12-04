@@ -1,6 +1,7 @@
 use crate::models::{
     AuthState, BackendMode, ChatMessage, ConnectionStatus, DeliveryStatus, GroupRole, MentionSpan,
-    QuotedMessage, ReactionSummary, StickerItem, ThreadSummary, UserProfile, ZaloReaction,
+    QuotedMessage, ReactionSummary, StickerItem, StickerPack, ThreadSummary, UserProfile,
+    ZaloReaction,
 };
 
 /// Mọi thao tác từ tầng Giao diện (`deplao-gui`) gửi bất đồng bộ xuống `deplao-backend`.
@@ -29,10 +30,11 @@ pub enum BackendCommand {
     SelectThread {
         thread_id: String,
     },
-    /// Tải thêm trang tin nhắn cũ hơn từ SQLite / lịch sử Zalo khi cuộn lên trên.
+    /// Tải thêm trang tin nhắn cũ hơn từ SQLite / lịch sử Zalo khi bấm xem thêm.
     LoadOlderMessages {
         thread_id: String,
         before_timestamp_ms: i64,
+        current_loaded_count: usize,
     },
     /// Ghim hoặc bỏ ghim cuộc trò chuyện trên danh sách.
     TogglePinThread {
@@ -149,6 +151,12 @@ pub enum BackendEvent {
         message: Box<ChatMessage>,
         sqlite_total_messages: usize,
     },
+    /// Nâng cấp định danh tạm (`local-msg-*`) sang `msgId` thật của máy chủ Zalo ngay sau khi gửi thành công.
+    MessageIdUpgraded {
+        thread_id: String,
+        temp_msg_id: String,
+        message: Box<ChatMessage>,
+    },
     MessageStatusUpdated {
         thread_id: String,
         msg_id: String,
@@ -163,6 +171,7 @@ pub enum BackendEvent {
         thread_id: String,
         typing_users: Vec<String>,
     },
+    LiveStickersLoaded(Vec<StickerPack>),
     DesktopNotification {
         title: String,
         body: String,

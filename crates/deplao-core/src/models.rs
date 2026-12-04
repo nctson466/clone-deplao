@@ -307,10 +307,16 @@ impl FileAttachment {
     }
 }
 
+fn default_sticker_type() -> u32 {
+    7
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerItem {
     pub sticker_id: u32,
     pub cate_id: u32,
+    #[serde(default = "default_sticker_type")]
+    pub sticker_type: u32,
     pub pack_name: String,
     pub label: String,
     pub emoji_art: String,
@@ -460,6 +466,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱👋".into(),
                     accent_color: 0xF59E0B,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 1002,
@@ -469,6 +476,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱🔥".into(),
                     accent_color: 0xEF4444,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 1003,
@@ -478,6 +486,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱💖".into(),
                     accent_color: 0xEC4899,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 1004,
@@ -487,6 +496,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱🤔".into(),
                     accent_color: 0x3B82F6,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 1005,
@@ -496,6 +506,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱💤".into(),
                     accent_color: 0x8B5CF6,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 1006,
@@ -505,6 +516,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐱💯".into(),
                     accent_color: 0x10B981,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
             ],
         },
@@ -521,6 +533,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "☕✨".into(),
                     accent_color: 0xF97316,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 2002,
@@ -530,6 +543,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🚀✅".into(),
                     accent_color: 0x22C55E,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 2003,
@@ -539,6 +553,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "📝😅".into(),
                     accent_color: 0xEAB308,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 2004,
@@ -548,6 +563,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🙌✨".into(),
                     accent_color: 0xA855F7,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 2005,
@@ -557,6 +573,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "👍🎉".into(),
                     accent_color: 0x06B6D4,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 2006,
@@ -566,6 +583,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "⏰🏃".into(),
                     accent_color: 0xEF4444,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
             ],
         },
@@ -582,6 +600,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐥👌".into(),
                     accent_color: 0xFACC15,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 3002,
@@ -591,6 +610,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐥🤣".into(),
                     accent_color: 0xFB923C,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 3003,
@@ -600,6 +620,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐥❤️".into(),
                     accent_color: 0xF43F5E,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
                 StickerItem {
                     sticker_id: 3004,
@@ -609,6 +630,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     emoji_art: "🐥🍲".into(),
                     accent_color: 0x14B8A6,
                     sprite_url: None,
+                    sticker_type: 7,
                 },
             ],
         },

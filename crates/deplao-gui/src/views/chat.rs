@@ -1,8 +1,8 @@
 use deplao_core::text::matches_vietnamese_query;
 use deplao_core::{
-    ChatMessage, ConnectionStatus, DeliveryStatus, FileTransferState, GroupRole, MessageContent,
-    PhotoAttachment, QuotedMessage, StickerItem, ThreadKind, ThreadSummary, ZaloReaction,
-    builtin_sticker_packs,
+    BackendMode, ChatMessage, ConnectionStatus, DeliveryStatus, FileTransferState, GroupRole,
+    MessageContent, PhotoAttachment, QuotedMessage, StickerItem, ThreadKind, ThreadSummary,
+    ZaloReaction, builtin_sticker_packs,
 };
 use iced::widget::text::LineHeight;
 use iced::widget::{
@@ -180,7 +180,12 @@ pub fn view_chat_pane(app: &DepLaoApp) -> Element<'_, Message> {
     // 6. Vùng hiển thị tin nhắn (nhóm theo người gửi liên tiếp giống Zalo PC)
     let mut msg_list_col = column![].spacing(6).padding([14, 18]).width(Fill);
 
-    if app.has_older_messages && app.in_chat_search_query.trim().is_empty() {
+    let can_request_older = app.has_older_messages
+        || (app.backend_mode == BackendMode::ZaloWebLive
+            && app.messages.is_empty()
+            && (thread.id == "dm-my-cloud" || thread.kind.is_group()));
+
+    if can_request_older && app.in_chat_search_query.trim().is_empty() {
         msg_list_col = msg_list_col.push(
             row![
                 Space::new().width(Fill),
@@ -458,14 +463,12 @@ fn view_message_item<'a>(
                             .color(colors::TEXT_SECONDARY)
                             .line_height(LineHeight::Relative(1.3)),
                     ]
-                    .spacing(2)
-                    .width(Fill),
+                    .spacing(2),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
             .padding([6, 10])
-            .width(Fill)
             .style(theme::quote_container(msg.is_self)),
         );
     }
@@ -474,6 +477,7 @@ fn view_message_item<'a>(
     let body_el: Element<'a, Message> = match &msg.content {
         MessageContent::Text { text: content, .. } => text(content)
             .size(14)
+            .wrapping(text::Wrapping::WordOrGlyph)
             .line_height(LineHeight::Relative(1.45))
             .into(),
 
@@ -487,6 +491,7 @@ fn view_message_item<'a>(
                 p_col = p_col.push(
                     text(cap)
                         .size(13.8)
+                        .wrapping(text::Wrapping::WordOrGlyph)
                         .line_height(LineHeight::Relative(1.42)),
                 );
             }
@@ -842,7 +847,11 @@ fn view_photo_thumbnail<'a>(
 }
 
 fn view_sticker_picker_panel(app: &DepLaoApp) -> Element<'_, Message> {
-    let packs = builtin_sticker_packs();
+    let packs = if app.live_sticker_packs.is_empty() {
+        builtin_sticker_packs()
+    } else {
+        app.live_sticker_packs.clone()
+    };
     let selected_idx = app.selected_sticker_pack_idx.min(packs.len().saturating_sub(1));
 
     let pack_tabs = packs.iter().enumerate().map(|(idx, pack)| {

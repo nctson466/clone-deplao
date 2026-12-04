@@ -1,5 +1,5 @@
 use deplao_core::text::matches_vietnamese_query;
-use deplao_core::{ThreadKind, ThreadSummary};
+use deplao_core::{BackendMode, ThreadKind, ThreadSummary};
 use iced::widget::{Space, button, column, container, row, rule, scrollable, stack, text, text_input};
 use iced::{Alignment, Color, Element, Fill};
 
@@ -138,11 +138,25 @@ fn view_messages_list_panel(app: &DepLaoApp) -> Element<'_, Message> {
         rule::horizontal(1),
     ];
 
+    let hide_untouched_contacts = app.backend_mode == BackendMode::ZaloWebLive
+        && app.sidebar_filter == SidebarFilter::All
+        && app.search_query.trim().is_empty()
+        && app
+            .threads
+            .iter()
+            .any(|t| t.id != "dm-my-cloud" && (t.last_timestamp_ms > 0 || t.is_pinned));
+
     let filtered: Vec<&ThreadSummary> = app
         .threads
         .iter()
         .filter(|t| match app.sidebar_filter {
-            SidebarFilter::All => true,
+            SidebarFilter::All => !(hide_untouched_contacts
+                && !t.kind.is_group()
+                && t.id != "dm-my-cloud"
+                && !t.is_pinned
+                && t.unread_count == 0
+                && t.last_timestamp_ms == 0
+                && app.active_thread_id.as_deref() != Some(t.id.as_str())),
             SidebarFilter::Unread => t.unread_count > 0,
             SidebarFilter::Groups => t.kind.is_group(),
             SidebarFilter::Pinned => t.is_pinned,

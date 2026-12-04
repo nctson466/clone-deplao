@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use deplao_core::{ChatMessage, ThreadSummary};
+use deplao_core::{ChatMessage, DeliveryStatus, ThreadSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Kho lưu trữ cục bộ SQLite siêu nhẹ (giới hạn bộ nhớ đệm trang SQLite tối đa 2 MB).
@@ -50,6 +50,12 @@ impl ChatStore {
 
             CREATE INDEX IF NOT EXISTS idx_messages_thread_ts
                 ON messages (thread_id, ts DESC);
+
+            CREATE TABLE IF NOT EXISTS msg_meta (
+                msg_id      TEXT PRIMARY KEY,
+                cli_msg_id  TEXT NOT NULL,
+                ts          INTEGER NOT NULL
+            );
             ",
         )?;
         Ok(())
@@ -123,7 +129,50 @@ impl ChatStore {
         Ok(())
     }
 
-    /// Tìm và xóa tin nhắn tạm (`local-msg-*` / `stk-*`) vừa gửi trong vòng 15 giây có cùng nội dung
+    pub fn upsert_msg_meta(&self, msg_id: &str, cli_msg_id: &str, ts: i64) {
+        if msg_id.is_empty() || cli_msg_id.is_empty() {
+            return;
+        }
+        let _ = self.conn.execute(
+            "INSERT INTO msg_meta (msg_id, cli_msg_id, ts)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(msg_id) DO UPDATE SET
+                cli_msg_id = excluded.cli_msg_id,
+                ts = excluded.ts",
+            params![msg_id, cli_msg_id, ts],
+        );
+    }
+
+    pub fn get_msg_meta(&self, msg_id: &str) -> Option<(String, i64)> {
+        self.conn
+            .query_row(
+                "SELECT cli_msg_id, ts FROM msg_meta WHERE msg_id = ?1",
+                params![msg_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Nâng cấp một tin nhắn tạm (`local-msg-*` / `stk-*` / `img-*` / `file-*`) sang `msgId` thật của Zalo.
+    pub fn upgrade_optimistic_message_id(
+        &self,
+        temp_msg_id: &str,
+        real_msg_id: &str,
+        cli_msg_id: &str,
+        status: DeliveryStatus,
+    ) -> Option<ChatMessage> {
+        let mut msg = self.get_message(temp_msg_id).ok()??;
+        let _ = self.delete_message(temp_msg_id);
+        msg.id = real_msg_id.to_string();
+        msg.status = status;
+        let _ = self.upsert_message(&msg);
+        self.upsert_msg_meta(real_msg_id, cli_msg_id, msg.timestamp_ms);
+        Some(msg)
+    }
+
+    /// Tìm và xóa tin nhắn tạm (`local-msg-*` / `stk-*` / `img-*` / `file-*`) vừa gửi trong vòng 25 giây
     /// để tránh nhân đôi khi WebSocket Zalo dội ngược (echo) tin nhắn thật có `msgId` chuẩn từ máy chủ.
     pub fn remove_matching_optimistic_message(
         &self,
@@ -133,11 +182,14 @@ impl ChatStore {
         if !real_msg.is_self {
             return None;
         }
-        let (recent, _) = self.load_recent_messages(thread_id, 15).ok()?;
+        let (recent, _) = self.load_recent_messages(thread_id, 20).ok()?;
         let target_summary = real_msg.content.summary_text();
         for candidate in recent.into_iter().rev() {
-            let is_temp = candidate.id.starts_with("local-msg-") || candidate.id.starts_with("stk-");
-            let close_in_time = (real_msg.timestamp_ms - candidate.timestamp_ms).abs() <= 20_000;
+            let is_temp = candidate.id.starts_with("local-msg-")
+                || candidate.id.starts_with("stk-")
+                || candidate.id.starts_with("img-")
+                || candidate.id.starts_with("file-");
+            let close_in_time = (real_msg.timestamp_ms - candidate.timestamp_ms).abs() <= 30_000;
             if is_temp
                 && candidate.is_self
                 && close_in_time

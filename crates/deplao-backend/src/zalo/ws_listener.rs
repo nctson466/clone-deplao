@@ -22,6 +22,7 @@ pub struct SyncedZaloMessage {
     pub thread_id: String,
     pub is_group: bool,
     pub peer_display_name: Option<String>,
+    pub cli_msg_id: Option<String>,
     pub message: ChatMessage,
 }
 
@@ -41,6 +42,10 @@ pub enum WsSyncSignal {
     Typing {
         thread_id: String,
         typing_users: Vec<String>,
+    },
+    FileUploadDone {
+        file_id: String,
+        file_url: String,
     },
 }
 
@@ -442,6 +447,26 @@ fn handle_decoded_ws_command(
                 }
             }
         }
+        // Sự kiện điều khiển (hoàn tất tải tệp lên đám mây `file_done`)
+        601 => {
+            if let Some(controls) = payload["controls"].as_array() {
+                for ctrl in controls {
+                    let act_type = ctrl["content"]["act_type"].as_str().unwrap_or("");
+                    if act_type == "file_done" {
+                        let file_id =
+                            value_to_string(&ctrl["content"]["fileId"]).unwrap_or_default();
+                        let file_url = ctrl["content"]["data"]["url"]
+                            .as_str()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if !file_id.is_empty() && !file_url.is_empty() {
+                            let _ = sync_tx.send(WsSyncSignal::FileUploadDone { file_id, file_url });
+                        }
+                    }
+                }
+            }
+        }
         // Sự kiện đang gõ phím (Typing)
         602 => {
             if let Some(actions) = payload["actions"].as_array() {
@@ -485,9 +510,10 @@ pub fn parse_zalo_raw_message(
     self_uid: &str,
     fallback_thread_id: Option<&str>,
 ) -> Option<SyncedZaloMessage> {
+    let cli_msg_id = value_to_string(&raw["cliMsgId"]);
     let msg_id = value_to_string(&raw["msgId"])
         .or_else(|| value_to_string(&raw["globalMsgId"]))
-        .or_else(|| value_to_string(&raw["cliMsgId"]))?;
+        .or_else(|| cli_msg_id.clone())?;
 
     let raw_from = value_to_string(&raw["uidFrom"]).unwrap_or_default();
     let raw_to = value_to_string(&raw["idTo"]).unwrap_or_default();
@@ -563,6 +589,7 @@ pub fn parse_zalo_raw_message(
         thread_id: thread_id.clone(),
         is_group,
         peer_display_name,
+        cli_msg_id,
         message: ChatMessage {
             id: msg_id,
             thread_id,
@@ -633,6 +660,7 @@ fn parse_zalo_content(
         "chat.sticker" => {
             let sticker_id = value_to_i64(&content_val["id"]).unwrap_or(0).max(0) as u32;
             let cate_id = value_to_i64(&content_val["catId"]).unwrap_or(0).max(0) as u32;
+            let sticker_type = value_to_i64(&content_val["type"]).unwrap_or(7).max(1) as u32;
             let label = content_val["text"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
@@ -641,6 +669,7 @@ fn parse_zalo_content(
             MessageContent::Sticker(StickerItem {
                 sticker_id,
                 cate_id,
+                sticker_type,
                 pack_name: "Zalo Sticker".to_string(),
                 label,
                 emoji_art: "😊".to_string(),

@@ -549,3 +549,315 @@ fn multi_account_login_logout_switch_and_relogin_leaves_zero_residue() {
         assert!(ui.find("Nhóm Dự Án Tài Khoản B").is_err());
     }
 }
+
+#[test]
+fn live_mode_features_pagination_id_upgrade_clipboard_guard_stickers_and_sidebar_filtering() {
+    let mut app = DepLaoApp::boot().0;
+    assert_eq!(app.backend_mode, deplao_core::BackendMode::ZaloWebLive);
+
+    let profile = deplao_core::UserProfile {
+        id: "uid-live-me".into(),
+        display_name: "Sơn".into(),
+        status_text: "Đang hoạt động".into(),
+        avatar_color: 0x0068FF,
+        avatar_url: None,
+    };
+
+    let grp_live = deplao_core::ThreadSummary {
+        id: "grp-live-1".into(),
+        name: "Nhóm Kỹ Thuật Live".into(),
+        avatar_color: 0x0068FF,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Group {
+            members: vec![
+                deplao_core::GroupMember {
+                    id: "uid-live-me".into(),
+                    display_name: "Sơn (Bạn)".into(),
+                    role: GroupRole::Owner,
+                    is_online: true,
+                    avatar_color: 0x0068FF,
+                },
+                deplao_core::GroupMember {
+                    id: "uid-peer-1".into(),
+                    display_name: "Trần Hải Đăng".into(),
+                    role: GroupRole::Member,
+                    is_online: true,
+                    avatar_color: 0x10B981,
+                },
+            ],
+            my_role: GroupRole::Owner,
+            topic: None,
+        },
+        last_message_preview: "Nhóm trò chuyện".into(),
+        last_time_label: "".into(),
+        last_timestamp_ms: 1,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+
+    let dm_active = deplao_core::ThreadSummary {
+        id: "dm-active-1".into(),
+        name: "Bạn Đang Nhắn".into(),
+        avatar_color: 0x10B981,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Direct {
+            peer_id: "dm-active-1".into(),
+            is_online: true,
+            last_seen_label: "Vừa mới truy cập".into(),
+        },
+        last_message_preview: "Hẹn chiều nay họp nhé".into(),
+        last_time_label: "Hôm qua".into(),
+        last_timestamp_ms: 1_764_850_000_000,
+        unread_count: 1,
+        is_pinned: false,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+
+    let dm_pinned_idle = deplao_core::ThreadSummary {
+        id: "dm-pinned-1".into(),
+        name: "Bạn Thân Đã Ghim".into(),
+        avatar_color: 0xEC4899,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Direct {
+            peer_id: "dm-pinned-1".into(),
+            is_online: false,
+            last_seen_label: "Bạn bè Zalo".into(),
+        },
+        last_message_preview: "Nhấn để trò chuyện".into(),
+        last_time_label: "".into(),
+        last_timestamp_ms: 0,
+        unread_count: 0,
+        is_pinned: true,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+
+    let dm_untouched = deplao_core::ThreadSummary {
+        id: "dm-idle-1".into(),
+        name: "Bạn Bè Chưa Nhắn Bao Giờ".into(),
+        avatar_color: 0xF59E0B,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Direct {
+            peer_id: "dm-idle-1".into(),
+            is_online: false,
+            last_seen_label: "Bạn bè Zalo".into(),
+        },
+        last_message_preview: "Nhấn để trò chuyện".into(),
+        last_time_label: "".into(),
+        last_timestamp_ms: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::WorkspaceHydrated {
+            profile,
+            threads: vec![dm_pinned_idle, dm_active, grp_live, dm_untouched],
+            active_thread_id: Some("grp-live-1".into()),
+            active_messages: Vec::new(),
+            has_older_messages: false,
+            sqlite_total_messages: 0,
+        },
+    )));
+
+    // 1. Kiểm tra avatar 1 chữ "Sơn" -> "SƠ", lọc ẩn danh bạ chưa nhắn khỏi tab Tất cả nhưng hiện trong Danh bạ & Tìm kiếm
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("SƠ").is_ok());
+        assert!(ui.find("Bạn Thân Đã Ghim").is_ok());
+        assert!(ui.find("Bạn Đang Nhắn").is_ok());
+        assert!(ui.find("Nhóm Kỹ Thuật Live").is_ok());
+        assert!(
+            ui.find("Bạn Bè Chưa Nhắn Bao Giờ").is_err(),
+            "Bạn bè chưa từng nhắn (ts=0) không được chèn ngập danh sách hội thoại chính"
+        );
+        // Nhóm trống vẫn hiển thị nút tải tin nhắn cũ trên đám mây
+        ui.click("Xem thêm tin nhắn cũ hơn")
+            .expect("Nhóm trống trong ZaloWebLive phải cho phép bấm tải tin nhắn cũ");
+        for m in ui.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+
+    let _ = app.update(Message::SearchChanged("chua nhan".into()));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Bạn Bè Chưa Nhắn Bao Giờ").is_ok());
+    }
+    let _ = app.update(Message::ClearSearch);
+
+    let _ = app.update(Message::SetPrimaryNav(PrimaryNav::Contacts));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Bạn Bè Chưa Nhắn Bao Giờ").is_ok());
+    }
+    let _ = app.update(Message::SetPrimaryNav(PrimaryNav::Messages));
+
+    // 2. Phân trang nhiều đợt (>60 tin nhắn) không bị cắt cụt
+    let many_msgs: Vec<deplao_core::ChatMessage> = (0..85)
+        .map(|i| deplao_core::ChatMessage {
+            id: format!("hist-msg-{i}"),
+            thread_id: "grp-live-1".into(),
+            sender_id: "uid-peer-1".into(),
+            sender_name: "Trần Hải Đăng".into(),
+            sender_avatar_color: 0x10B981,
+            is_self: false,
+            timestamp_ms: 1_764_800_000_000 + (i as i64) * 1000,
+            time_label: "09:00".into(),
+            content: deplao_core::MessageContent::Text {
+                text: format!("Tin lịch sử #{i}"),
+                mentions: Vec::new(),
+            },
+            quote: None,
+            reactions: Vec::new(),
+            status: deplao_core::DeliveryStatus::Seen,
+        })
+        .collect();
+
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::ThreadMessagesLoaded {
+            thread_id: "grp-live-1".into(),
+            messages: many_msgs,
+            has_older: true,
+            sqlite_total_messages: 85,
+        },
+    )));
+    assert_eq!(app.messages.len(), 85);
+
+    // 3. Optimistic MessageIdUpgraded nâng cấp ID tạm -> ID thật trên cả danh sách, Reply & Reaction picker
+    let optimistic_msg = deplao_core::ChatMessage {
+        id: "local-msg-999".into(),
+        thread_id: "grp-live-1".into(),
+        sender_id: "uid-live-me".into(),
+        sender_name: "Bạn".into(),
+        sender_avatar_color: 0x0068FF,
+        is_self: true,
+        timestamp_ms: 1_764_890_000_000,
+        time_label: "Vừa xong".into(),
+        content: deplao_core::MessageContent::Text {
+            text: "https://github.com/nctson466/clone-deplao/releases/download/v0.1.3/very-long-unbroken-link-that-wraps-cleanly".into(),
+            mentions: Vec::new(),
+        },
+        quote: None,
+        reactions: Vec::new(),
+        status: deplao_core::DeliveryStatus::Sending,
+    };
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::MessageUpserted {
+            thread_id: "grp-live-1".into(),
+            message: Box::new(optimistic_msg.clone()),
+            sqlite_total_messages: 86,
+        },
+    )));
+    assert_eq!(app.messages.len(), 85); // Giữ nguyên cửa sổ 85 đã mở rộng
+
+    let _ = app.update(Message::StartReply(deplao_core::QuotedMessage {
+        msg_id: "local-msg-999".into(),
+        sender_id: "uid-live-me".into(),
+        sender_name: "Bạn".into(),
+        snippet: "Tin vừa gửi".into(),
+    }));
+    let _ = app.update(Message::ToggleReactionPicker("local-msg-999".into()));
+
+    let mut confirmed_msg = optimistic_msg;
+    confirmed_msg.id = "7890123456".into();
+    confirmed_msg.status = deplao_core::DeliveryStatus::Sent;
+
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::MessageIdUpgraded {
+            thread_id: "grp-live-1".into(),
+            temp_msg_id: "local-msg-999".into(),
+            message: Box::new(confirmed_msg),
+        },
+    )));
+
+    assert!(app.messages.iter().all(|m| m.id != "local-msg-999"));
+    assert!(app.messages.iter().any(|m| m.id == "7890123456"));
+    assert_eq!(
+        app.active_reply_quote.as_ref().map(|q| q.msg_id.as_str()),
+        Some("7890123456")
+    );
+    assert_eq!(
+        app.active_reaction_picker_msg_id.as_deref(),
+        Some("7890123456")
+    );
+
+    // 4. Trong ZaloWebLive, nếu Clipboard không có ảnh chụp màn hình thì cảnh báo thay vì sinh ảnh giả
+    let count_before_paste = app.messages.len();
+    if arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_image().ok())
+        .is_none()
+    {
+        let _ = app.update(Message::PasteClipboardAttachment);
+        assert_eq!(app.messages.len(), count_before_paste);
+        assert!(
+            app.banner_notice
+                .as_deref()
+                .is_some_and(|s| s.contains("Clipboard hiện chưa có hình ảnh"))
+        );
+    }
+
+    // 5. Nhãn dán thật từ Zalo (LiveStickersLoaded) hiển thị trong Sticker Picker
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::LiveStickersLoaded(vec![deplao_core::StickerPack {
+            cate_id: 10425,
+            name: "Mèo Ami Bụng Bự".into(),
+            icon_emoji: "🐱".into(),
+            stickers: vec![deplao_core::StickerItem {
+                sticker_id: 49281,
+                cate_id: 10425,
+                sticker_type: 7,
+                pack_name: "Mèo Ami Bụng Bự".into(),
+                label: "Xin chào nhé".into(),
+                emoji_art: "🐱👋".into(),
+                accent_color: 0x0068FF,
+                sprite_url: None,
+            }],
+        }]),
+    )));
+    let _ = app.update(Message::ToggleStickerPicker);
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Mèo Ami Bụng Bự").is_ok());
+        assert!(ui.find("Xin chào nhé").is_ok());
+    }
+
+    // 6. Nhóm thật mới tạo từ máy chủ Zalo (ID số) tự động được chuyển tới
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::ThreadMessagesLoaded {
+            thread_id: "3918273645".into(),
+            messages: vec![deplao_core::ChatMessage {
+                id: "grp-init-1".into(),
+                thread_id: "3918273645".into(),
+                sender_id: "system".into(),
+                sender_name: "Hệ thống".into(),
+                sender_avatar_color: 0x64748B,
+                is_self: false,
+                timestamp_ms: 1_764_895_000_000,
+                time_label: "Vừa xong".into(),
+                content: deplao_core::MessageContent::System(
+                    deplao_core::GroupSystemEvent::GroupCreated {
+                        creator: "Bạn".into(),
+                        group_name: "Nhóm Thật Trên Zalo".into(),
+                    },
+                ),
+                quote: None,
+                reactions: Vec::new(),
+                status: deplao_core::DeliveryStatus::Seen,
+            }],
+            has_older: false,
+            sqlite_total_messages: 87,
+        },
+    )));
+    assert_eq!(app.active_thread_id.as_deref(), Some("3918273645"));
+}

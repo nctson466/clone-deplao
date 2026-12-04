@@ -564,7 +564,7 @@ pub fn view_create_group_modal(app: &DepLaoApp) -> Element<'_, Message> {
         .threads
         .iter()
         .filter(|t| !t.kind.is_group() && t.id != "dm-my-cloud")
-        .take(6)
+        .take(40)
         .map(|t| (t.name.clone(), t.avatar_color))
         .collect();
 
@@ -635,7 +635,7 @@ pub fn view_create_group_modal(app: &DepLaoApp) -> Element<'_, Message> {
             ))
             .size(12.5)
             .color(colors::TEXT_SECONDARY),
-            column(member_rows).spacing(6),
+            scrollable(column(member_rows).spacing(6)).height(220),
             rule::horizontal(1),
             row![
                 Space::new().width(Fill),

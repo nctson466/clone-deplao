@@ -8,8 +8,8 @@ use deplao_backend::media_cache::{
 use deplao_backend::{BackendHandle, WorkerOutput};
 use deplao_core::{
     AuthState, BackendCommand, BackendEvent, BackendMode, ChatMessage, ConnectionStatus, GroupRole,
-    MentionSpan, PhotoAttachment, QuotedMessage, StickerItem, ThreadSummary, UserProfile,
-    ZaloReaction,
+    MentionSpan, PhotoAttachment, QuotedMessage, StickerItem, StickerPack, ThreadSummary,
+    UserProfile, ZaloReaction,
 };
 use iced::keyboard::{self, key};
 use iced::widget::{image, operation, qr_code, row, stack, text_editor};
@@ -92,6 +92,7 @@ pub struct DepLaoApp {
     pub active_reaction_picker_msg_id: Option<String>,
     pub show_sticker_picker: bool,
     pub selected_sticker_pack_idx: usize,
+    pub live_sticker_packs: Vec<StickerPack>,
 
     // Cột Thông tin hội thoại bên phải & Các hộp thoại (Tạo nhóm, Cài đặt, Xem ảnh Lightbox)
     pub show_group_drawer: bool,
@@ -254,6 +255,7 @@ impl DepLaoApp {
             active_reaction_picker_msg_id: None,
             show_sticker_picker: false,
             selected_sticker_pack_idx: 0,
+            live_sticker_packs: Vec::new(),
 
             show_group_drawer: false,
             drawer_tab: DrawerTab::Members,
@@ -564,13 +566,17 @@ impl DepLaoApp {
             }
 
             Message::LoadOlderHistory => {
-                if let (Some(tid), Some(oldest)) =
-                    (self.active_thread_id.clone(), self.messages.front())
-                {
-                    let before_ts = oldest.timestamp_ms;
+                if let Some(tid) = self.active_thread_id.clone() {
+                    let before_ts = self
+                        .messages
+                        .front()
+                        .map(|m| m.timestamp_ms)
+                        .unwrap_or(i64::MAX);
+                    let current_loaded_count = self.messages.len();
                     self.send_cmd(BackendCommand::LoadOlderMessages {
                         thread_id: tid,
                         before_timestamp_ms: before_ts,
+                        current_loaded_count,
                     });
                 }
             }
@@ -777,12 +783,15 @@ impl DepLaoApp {
 
             Message::ImagePicked(Some((name, bytes))) => {
                 if let Some(tid) = self.active_thread_id.clone() {
+                    let (width, height) = ::image::load_from_memory(&bytes)
+                        .map(|img| (img.width().max(1), img.height().max(1)))
+                        .unwrap_or((480, 320));
                     let quote = self.active_reply_quote.take();
                     self.send_cmd(BackendCommand::SendPhoto {
                         thread_id: tid,
                         title: name,
-                        width: 480,
-                        height: 320,
+                        width,
+                        height,
                         png_bytes: bytes,
                         caption: None,
                         quote,
@@ -829,26 +838,45 @@ impl DepLaoApp {
 
             Message::PasteClipboardAttachment => {
                 if let Some(tid) = self.active_thread_id.clone() {
+                    let max_side = if self.backend_mode == BackendMode::ZaloWebLive {
+                        1280
+                    } else {
+                        560
+                    };
                     let pasted_img = arboard::Clipboard::new().ok().and_then(|mut cb| {
                         let img = cb.get_image().ok()?;
                         encode_rgba_to_thumbnail_png(
                             img.width as u32,
                             img.height as u32,
                             img.bytes.into_owned(),
-                            560,
+                            max_side,
                         )
                     });
 
-                    let (w, h, png_bytes, title) = match pasted_img {
+                    let (w, h, png_bytes, title, caption) = match pasted_img {
                         Some((w, h, png)) => {
-                            (w, h, png, "Ảnh_chụp_màn_hình.png".to_string())
+                            let cap = if self.backend_mode == BackendMode::ZaloWebLive {
+                                None
+                            } else {
+                                Some("Ảnh chụp màn hình vừa gửi".to_string())
+                            };
+                            (w, h, png, "Ảnh_chụp_màn_hình.png".to_string(), cap)
                         }
-                        None => (
-                            420,
-                            240,
-                            generate_artwork_png(420, 240, 1),
-                            "Ảnh_chụp_nhanh.png".to_string(),
-                        ),
+                        None => {
+                            if self.backend_mode == BackendMode::ZaloWebLive {
+                                self.banner_notice = Some(
+                                    "Clipboard hiện chưa có hình ảnh (bấm Win + Shift + S chụp màn hình trước khi dán)".to_string(),
+                                );
+                                return Task::none();
+                            }
+                            (
+                                420,
+                                240,
+                                generate_artwork_png(420, 240, 1),
+                                "Ảnh_chụp_nhanh.png".to_string(),
+                                Some("Ảnh chụp màn hình vừa gửi".to_string()),
+                            )
+                        }
                     };
 
                     let quote = self.active_reply_quote.take();
@@ -871,7 +899,7 @@ impl DepLaoApp {
                                     png_bytes: png_bytes.clone(),
                                     remote_url: None,
                                 }],
-                                caption: Some("Ảnh chụp màn hình vừa gửi".into()),
+                                caption: caption.clone(),
                             },
                             quote: quote.clone(),
                             reactions: Vec::new(),
@@ -884,7 +912,7 @@ impl DepLaoApp {
                         width: w,
                         height: h,
                         png_bytes,
-                        caption: Some("Ảnh chụp màn hình vừa gửi".into()),
+                        caption,
                         quote,
                     });
                 }
@@ -1276,9 +1304,19 @@ impl DepLaoApp {
                 has_older,
                 ..
             } => {
+                let is_newly_created_group = messages.len() == 1
+                    && messages.first().is_some_and(|m| {
+                        matches!(
+                            m.content,
+                            deplao_core::MessageContent::System(
+                                deplao_core::GroupSystemEvent::GroupCreated { .. }
+                            )
+                        )
+                    });
                 if self.active_thread_id.is_none()
                     || self.active_thread_id.as_deref() == Some(thread_id.as_str())
                     || thread_id.starts_with("grp-custom-")
+                    || is_newly_created_group
                 {
                     self.active_thread_id = Some(thread_id);
                     self.messages = messages.into_iter().collect();
@@ -1298,7 +1336,10 @@ impl DepLaoApp {
                     let mut cache = self.photo_handle_cache.borrow_mut();
                     for p in photos {
                         if !p.png_bytes.is_empty() {
-                            cache.insert(p.id.clone(), image::Handle::from_bytes(p.png_bytes.clone()));
+                            cache.insert(
+                                p.id.clone(),
+                                image::Handle::from_bytes(p.png_bytes.clone()),
+                            );
                         }
                     }
                 }
@@ -1306,16 +1347,67 @@ impl DepLaoApp {
                     if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
                         *existing = message;
                     } else {
-                        if self.messages.len() >= MAX_IN_MEMORY_MESSAGES {
+                        let cap = self.messages.len().clamp(MAX_IN_MEMORY_MESSAGES, 300);
+                        if self.messages.len() >= cap {
                             self.messages.pop_front();
                             self.has_older_messages = true;
                         }
-                        self.messages.push_back(message);
+                        if let Some(pos) = self
+                            .messages
+                            .iter()
+                            .position(|m| m.timestamp_ms > message.timestamp_ms)
+                        {
+                            self.messages.insert(pos, message);
+                        } else {
+                            self.messages.push_back(message);
+                        }
                     }
                 } else if !message.is_self
                     && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
                 {
                     t.unread_count = t.unread_count.saturating_add(1);
+                }
+            }
+            BackendEvent::MessageIdUpgraded {
+                thread_id,
+                temp_msg_id,
+                message,
+            } => {
+                let message = *message;
+                if let deplao_core::MessageContent::Photos { ref photos, .. } = message.content {
+                    let mut cache = self.photo_handle_cache.borrow_mut();
+                    for p in photos {
+                        if !p.png_bytes.is_empty() {
+                            cache.insert(
+                                p.id.clone(),
+                                image::Handle::from_bytes(p.png_bytes.clone()),
+                            );
+                        }
+                    }
+                }
+                if let Some(ref mut quote) = self.active_reply_quote
+                    && quote.msg_id == temp_msg_id
+                {
+                    quote.msg_id = message.id.clone();
+                }
+                if self.active_reaction_picker_msg_id.as_deref() == Some(temp_msg_id.as_str()) {
+                    self.active_reaction_picker_msg_id = Some(message.id.clone());
+                }
+                if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
+                    if self.messages.iter().any(|m| m.id == message.id) {
+                        self.messages.retain(|m| m.id != temp_msg_id);
+                        if let Some(existing) =
+                            self.messages.iter_mut().find(|m| m.id == message.id)
+                        {
+                            *existing = message;
+                        }
+                    } else if let Some(slot) =
+                        self.messages.iter_mut().find(|m| m.id == temp_msg_id)
+                    {
+                        *slot = message;
+                    } else {
+                        self.messages.push_back(message);
+                    }
                 }
             }
             BackendEvent::MessageStatusUpdated {
@@ -1348,6 +1440,14 @@ impl DepLaoApp {
                     t.typing_users = typing_users;
                 }
             }
+            BackendEvent::LiveStickersLoaded(packs) => {
+                self.live_sticker_packs = packs;
+                if !self.live_sticker_packs.is_empty()
+                    && self.selected_sticker_pack_idx >= self.live_sticker_packs.len()
+                {
+                    self.selected_sticker_pack_idx = 0;
+                }
+            }
             BackendEvent::DesktopNotification { title, body, .. } => {
                 self.banner_notice = Some(format!("{title}: {body}"));
             }
@@ -1358,7 +1458,8 @@ impl DepLaoApp {
     }
 
     fn push_local_optimistic_message(&mut self, msg: ChatMessage) {
-        if self.messages.len() >= MAX_IN_MEMORY_MESSAGES {
+        let cap = self.messages.len().clamp(MAX_IN_MEMORY_MESSAGES, 300);
+        if self.messages.len() >= cap {
             self.messages.pop_front();
             self.has_older_messages = true;
         }
@@ -1417,6 +1518,7 @@ impl DepLaoApp {
         self.active_reaction_picker_msg_id = None;
         self.show_sticker_picker = false;
         self.selected_sticker_pack_idx = 0;
+        self.live_sticker_packs.clear();
 
         self.show_group_drawer = false;
         self.drawer_tab = DrawerTab::Members;
@@ -1441,12 +1543,26 @@ impl DepLaoApp {
 /// Xử lý phím tắt cho khung soạn thảo Zalo PC (tương thích hoàn toàn với UniKey / EVKey trên Windows 10/11):
 /// - `Enter` (không kèm `Shift`) -> gửi tin nhắn ngay.
 /// - `Shift + Enter` -> xuống dòng mới.
+/// - `Ctrl + V` khi Clipboard đang chứa ảnh chụp màn hình -> dán và gửi ảnh ngay.
 /// - Bảo toàn tổ hợp ký tự tiếng Việt đa mã (`Binding::Sequence`).
 pub fn composer_key_binding(
     key_press: text_editor::KeyPress,
 ) -> Option<text_editor::Binding<Message>> {
     if !matches!(key_press.status, text_editor::Status::Focused { .. }) {
         return None;
+    }
+
+    if key_press.modifiers.command()
+        && !key_press.modifiers.alt()
+        && !key_press.modifiers.shift()
+        && key_press.key.to_latin(key_press.physical_key) == Some('v')
+        && let Ok(mut cb) = arboard::Clipboard::new()
+        && cb.get_text().map(|s| s.is_empty()).unwrap_or(true)
+        && cb.get_image().is_ok()
+    {
+        return Some(text_editor::Binding::Custom(
+            Message::PasteClipboardAttachment,
+        ));
     }
 
     if matches!(

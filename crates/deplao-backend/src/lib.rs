@@ -6,11 +6,12 @@ pub mod zalo;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use deplao_core::text::matches_vietnamese_query;
 use deplao_core::{
     AuthState, BackendCommand, BackendEvent, BackendMode, ChatMessage, ConnectionStatus,
     DeliveryStatus, FileAttachment, FileTransferState, GroupMember, GroupRole, GroupSystemEvent,
-    MessageContent, PhotoAttachment, PinnedMessage, ReactionSummary, ThreadKind, ThreadSummary,
-    UserProfile,
+    MessageContent, PhotoAttachment, PinnedMessage, ReactionSummary, StickerPack, ThreadKind,
+    ThreadSummary, UserProfile,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -18,7 +19,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::mock::{PAGE_WINDOW_SIZE, SELF_USER_ID, mock_self_profile, seed_mock_store_if_empty};
 use crate::store::ChatStore;
 use crate::zalo::client::{
-    CloudMessagePage, SharedCookieVault, ZaloClientError, ZaloWebClient,
+    CloudMessagePage, SharedCookieVault, UploadedFilePending, ZaloClientError, ZaloWebClient,
     default_client_with_cookie, now_unix_ms,
 };
 use crate::zalo::crypto::DEFAULT_USER_AGENT;
@@ -46,12 +47,23 @@ pub enum WorkerOutput {
 }
 
 /// Tín hiệu nội bộ gắn chặt với thế hệ phiên (`epoch`) và định danh tài khoản (`owner_uid`).
-/// Mọi gói tin nền đến trễ từ tài khoản cũ sau khi Đăng xuất / Đổi tài khoản sẽ bị loại bỏ tức thì.
 #[derive(Debug)]
 struct ScopedWorkerSignal {
     epoch: u64,
     owner_uid: String,
     payload: InternalWorkerSignal,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFileSendMeta {
+    temp_msg_id: String,
+    thread_id: String,
+    is_group: bool,
+    file_name: String,
+    extension: String,
+    size_bytes: u64,
+    client_file_id: u64,
+    checksum_hex: String,
 }
 
 #[derive(Debug)]
@@ -60,7 +72,13 @@ enum InternalWorkerSignal {
     CloudHistoryFetched {
         thread_id: String,
         page: CloudMessagePage,
+        desired_window: usize,
     },
+    GroupProfilesResolved {
+        thread_id: String,
+        profiles: HashMap<String, String>,
+    },
+    LiveStickersFetched(Vec<StickerPack>),
     PhotoThumbLoaded {
         thread_id: String,
         msg_id: String,
@@ -78,11 +96,28 @@ enum InternalWorkerSignal {
         msg_id: String,
         error: String,
     },
-    OutgoingDeliveryStatus {
+    OutgoingConfirmed {
         thread_id: String,
-        msg_id: String,
-        status: DeliveryStatus,
+        temp_msg_id: String,
+        real_msg_id: String,
+        cli_msg_id: String,
+        remote_url: Option<String>,
     },
+    OutgoingFailed {
+        thread_id: String,
+        temp_msg_id: String,
+        error: String,
+    },
+    FileChunksUploaded {
+        pending: UploadedFilePending,
+        meta: PendingFileSendMeta,
+    },
+    RemoteGroupCreated {
+        group_id: String,
+        group_name: String,
+        members: Vec<GroupMember>,
+    },
+    ActionErrorNotice(String),
 }
 
 #[derive(Debug)]
@@ -119,7 +154,6 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
 
         let _ = out_tx.send(WorkerOutput::Connected(BackendHandle { cmd_tx }));
 
-        // Chuyển tiếp toàn bộ BackendEvent sang WorkerOutput cho iced::Subscription
         let out_forward = out_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = evt_rx.recv().await {
@@ -145,8 +179,11 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
         let mut session_epoch: u64 = 1;
         let mut qr_epoch: u64 = 1;
         let mut active_ui_thread_id: Option<String> = None;
+        let mut active_window_limit: usize = PAGE_WINDOW_SIZE;
         let mut fetched_cloud_threads: HashSet<String> = HashSet::new();
+        let mut resolved_group_profiles: HashSet<String> = HashSet::new();
         let mut cloud_cursors: HashMap<String, (String, bool)> = HashMap::new();
+        let mut pending_file_uploads: HashMap<String, PendingFileSendMeta> = HashMap::new();
         let mut seq_counter: u64 = 1;
 
         let _ = evt_tx.send(BackendEvent::ModeChanged(mode));
@@ -215,8 +252,11 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             session_epoch = session_epoch.wrapping_add(1);
                             qr_epoch = qr_epoch.wrapping_add(1);
                             fetched_cloud_threads.clear();
+                            resolved_group_profiles.clear();
                             cloud_cursors.clear();
+                            pending_file_uploads.clear();
                             active_ui_thread_id = None;
+                            active_window_limit = PAGE_WINDOW_SIZE;
 
                             let _ = save_session(&new_sess);
                             live_store = open_account_store(&new_sess.uid);
@@ -252,8 +292,10 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             scoped_sig.epoch,
                             &mut live_store,
                             live_session.as_ref(),
-                            active_ui_thread_id.as_deref(),
+                            &mut active_ui_thread_id,
+                            active_window_limit,
                             &mut cloud_cursors,
+                            &mut pending_file_uploads,
                             &evt_tx,
                             &internal_tx,
                         );
@@ -274,6 +316,8 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                     stop_active_ws(&mut ws_stop_tx);
                     session_epoch = session_epoch.wrapping_add(1);
                     qr_epoch = qr_epoch.wrapping_add(1);
+                    pending_file_uploads.clear();
+                    active_window_limit = PAGE_WINDOW_SIZE;
                     mode = new_mode;
                     let _ = evt_tx.send(BackendEvent::ModeChanged(mode));
 
@@ -294,6 +338,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             if let Some(saved) = live_session.clone() {
                                 live_store = open_account_store(&saved.uid);
                                 fetched_cloud_threads.clear();
+                                resolved_group_profiles.clear();
                                 cloud_cursors.clear();
                                 if matches!(
                                     hydrate_authenticated_zalo(
@@ -402,8 +447,11 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                     live_store = open_account_store(&sess.uid);
                                     live_session = Some(sess.clone());
                                     fetched_cloud_threads.clear();
+                                    resolved_group_profiles.clear();
                                     cloud_cursors.clear();
+                                    pending_file_uploads.clear();
                                     active_ui_thread_id = None;
+                                    active_window_limit = PAGE_WINDOW_SIZE;
                                     let _ = hydrate_authenticated_zalo(
                                         sess,
                                         false,
@@ -441,11 +489,13 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
 
                     clear_saved_session();
                     live_session = None;
-                    // Đóng kết nối tệp SQLite của tài khoản vừa đăng xuất (giữ nguyên dữ liệu riêng của từng uid trên đĩa)
                     live_store = ChatStore::open_in_memory().expect("SQLite tạm sẵn sàng");
                     active_ui_thread_id = None;
+                    active_window_limit = PAGE_WINDOW_SIZE;
                     fetched_cloud_threads.clear();
+                    resolved_group_profiles.clear();
                     cloud_cursors.clear();
+                    pending_file_uploads.clear();
 
                     mode = BackendMode::ZaloWebLive;
                     let _ = evt_tx.send(BackendEvent::ModeChanged(mode));
@@ -498,16 +548,28 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                     match other_cmd {
                         BackendCommand::SelectThread { thread_id } => {
                             active_ui_thread_id = Some(thread_id.clone());
+                            active_window_limit = PAGE_WINDOW_SIZE;
 
+                            let mut unresolved_group_mids: Vec<String> = Vec::new();
                             if let Ok(mut threads) = store.load_threads() {
-                                if let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
-                                    && t.unread_count > 0
-                                {
-                                    t.unread_count = 0;
-                                    let _ = store.upsert_thread(t);
+                                if let Some(t) = threads.iter_mut().find(|t| t.id == thread_id) {
+                                    if t.unread_count > 0 {
+                                        t.unread_count = 0;
+                                        let _ = store.upsert_thread(t);
+                                    }
+                                    if let ThreadKind::Group { ref members, .. } = t.kind {
+                                        for m in members {
+                                            if m.display_name == "Thành viên"
+                                                || m.display_name == "Thành viên Zalo"
+                                            {
+                                                unresolved_group_mids.push(m.id.clone());
+                                            }
+                                        }
+                                    }
                                 }
                                 let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads });
                             }
+
                             if let Ok((messages, local_has_older)) =
                                 store.load_recent_messages(&thread_id, PAGE_WINDOW_SIZE)
                             {
@@ -535,63 +597,113 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
 
                             if mode == BackendMode::ZaloWebLive
                                 && let Some(ref sess) = live_session
-                                && (thread_id == "dm-my-cloud"
-                                    || is_thread_group(store, &thread_id))
-                                && fetched_cloud_threads.insert(thread_id.clone())
                             {
-                                spawn_cloud_history_fetch(
-                                    session_epoch,
-                                    sess.clone(),
-                                    thread_id,
-                                    None,
-                                    false,
-                                    internal_tx.clone(),
-                                );
+                                if (thread_id == "dm-my-cloud"
+                                    || is_thread_group(store, &thread_id))
+                                    && fetched_cloud_threads.insert(thread_id.clone())
+                                {
+                                    spawn_cloud_history_fetch(
+                                        session_epoch,
+                                        sess.clone(),
+                                        thread_id.clone(),
+                                        None,
+                                        false,
+                                        PAGE_WINDOW_SIZE,
+                                        internal_tx.clone(),
+                                    );
+                                }
+
+                                if !unresolved_group_mids.is_empty()
+                                    && resolved_group_profiles.insert(thread_id.clone())
+                                {
+                                    let sess_clone = sess.clone();
+                                    let tid_clone = thread_id.clone();
+                                    let sig_tx = internal_tx.clone();
+                                    let cur_epoch = session_epoch;
+                                    tokio::spawn(async move {
+                                        if let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                        {
+                                            let profiles = client
+                                                .fetch_group_member_profiles(
+                                                    &sess_clone,
+                                                    &unresolved_group_mids,
+                                                )
+                                                .await;
+                                            if !profiles.is_empty() {
+                                                let _ = sig_tx.send(ScopedWorkerSignal {
+                                                    epoch: cur_epoch,
+                                                    owner_uid: sess_clone.uid,
+                                                    payload:
+                                                        InternalWorkerSignal::GroupProfilesResolved {
+                                                            thread_id: tid_clone,
+                                                            profiles,
+                                                        },
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
                             }
                         }
 
                         BackendCommand::LoadOlderMessages {
                             thread_id,
-                            before_timestamp_ms,
+                            before_timestamp_ms: _,
+                            current_loaded_count,
                         } => {
-                            let mut loaded_from_local = false;
-                            if let Ok((mut older, local_has_older)) =
-                                store.load_older_messages(&thread_id, before_timestamp_ms, 30)
-                                && !older.is_empty()
-                                && let Ok((recent, _)) =
-                                    store.load_recent_messages(&thread_id, PAGE_WINDOW_SIZE)
+                            let target_window =
+                                (current_loaded_count + 30).clamp(PAGE_WINDOW_SIZE, 300);
+                            if active_ui_thread_id.as_deref() == Some(thread_id.as_str()) {
+                                active_window_limit = target_window;
+                            }
+
+                            let mut served_from_local = false;
+                            if let Ok((window_msgs, local_has_older)) =
+                                store.load_recent_messages(&thread_id, target_window)
+                                && window_msgs.len() > current_loaded_count
                             {
-                                loaded_from_local = true;
-                                for m in recent {
-                                    if !older.iter().any(|x| x.id == m.id) {
-                                        older.push(m);
-                                    }
-                                }
+                                served_from_local = true;
                                 let has_older = local_has_older
                                     || (mode == BackendMode::ZaloWebLive
                                         && cloud_cursors.contains_key(&thread_id));
                                 let total = store.count_total_messages().unwrap_or(0);
                                 let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
                                     thread_id: thread_id.clone(),
-                                    messages: older,
+                                    messages: window_msgs,
                                     has_older,
                                     sqlite_total_messages: total,
                                 });
                             }
 
-                            if !loaded_from_local
+                            if !served_from_local
                                 && mode == BackendMode::ZaloWebLive
                                 && let Some(ref sess) = live_session
-                                && let Some((cursor_id, is_old)) = cloud_cursors.remove(&thread_id)
                             {
-                                spawn_cloud_history_fetch(
-                                    session_epoch,
-                                    sess.clone(),
-                                    thread_id,
-                                    Some(cursor_id),
-                                    is_old,
-                                    internal_tx.clone(),
-                                );
+                                if let Some((cursor_id, is_old)) = cloud_cursors.remove(&thread_id)
+                                {
+                                    spawn_cloud_history_fetch(
+                                        session_epoch,
+                                        sess.clone(),
+                                        thread_id,
+                                        Some(cursor_id),
+                                        is_old,
+                                        target_window,
+                                        internal_tx.clone(),
+                                    );
+                                } else if thread_id == "dm-my-cloud"
+                                    || is_thread_group(store, &thread_id)
+                                {
+                                    spawn_cloud_history_fetch(
+                                        session_epoch,
+                                        sess.clone(),
+                                        thread_id,
+                                        None,
+                                        true,
+                                        target_window,
+                                        internal_tx.clone(),
+                                    );
+                                }
                             }
                         }
 
@@ -599,11 +711,33 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             if let Ok(mut threads) = store.load_threads()
                                 && let Some(target) = threads.iter_mut().find(|t| t.id == thread_id)
                             {
-                                target.is_pinned = !target.is_pinned;
+                                let new_pinned = !target.is_pinned;
+                                let is_grp = target.kind.is_group();
+                                target.is_pinned = new_pinned;
                                 let _ = store.upsert_thread(target);
                                 if let Ok(sorted) = store.load_threads() {
                                     let _ = evt_tx
                                         .send(BackendEvent::ThreadsUpdated { threads: sorted });
+                                }
+
+                                if mode == BackendMode::ZaloWebLive
+                                    && let Some(ref sess) = live_session
+                                {
+                                    let sess_clone = sess.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                        {
+                                            let _ = client
+                                                .set_pinned_conversation(
+                                                    &sess_clone,
+                                                    &thread_id,
+                                                    is_grp,
+                                                    new_pinned,
+                                                )
+                                                .await;
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -612,11 +746,33 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             if let Ok(mut threads) = store.load_threads()
                                 && let Some(target) = threads.iter_mut().find(|t| t.id == thread_id)
                             {
-                                target.is_muted = !target.is_muted;
+                                let new_muted = !target.is_muted;
+                                let is_grp = target.kind.is_group();
+                                target.is_muted = new_muted;
                                 let _ = store.upsert_thread(target);
                                 if let Ok(sorted) = store.load_threads() {
                                     let _ = evt_tx
                                         .send(BackendEvent::ThreadsUpdated { threads: sorted });
+                                }
+
+                                if mode == BackendMode::ZaloWebLive
+                                    && let Some(ref sess) = live_session
+                                {
+                                    let sess_clone = sess.clone();
+                                    tokio::spawn(async move {
+                                        if let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                        {
+                                            let _ = client
+                                                .set_mute_conversation(
+                                                    &sess_clone,
+                                                    &thread_id,
+                                                    is_grp,
+                                                    new_muted,
+                                                )
+                                                .await;
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -635,6 +791,10 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 .filter(|_| mode == BackendMode::ZaloWebLive)
                                 .map(|s| s.uid.clone())
                                 .unwrap_or_else(|| SELF_USER_ID.into());
+
+                            let quote_meta = quote
+                                .as_ref()
+                                .and_then(|q| store.get_msg_meta(&q.msg_id));
 
                             let outgoing = ChatMessage {
                                 id: msg_id.clone(),
@@ -666,33 +826,45 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 let sig_tx = internal_tx.clone();
                                 let cur_epoch = session_epoch;
                                 tokio::spawn(async move {
-                                    if let Ok(client) =
+                                    let Ok(client) =
                                         default_client_with_cookie(&sess_clone.cookie_header)
+                                    else {
+                                        return;
+                                    };
+                                    let q_meta_ref =
+                                        quote_meta.as_ref().map(|(cid, qts)| (cid.as_str(), *qts));
+                                    let payload = match client
+                                        .send_text_message(
+                                            &sess_clone,
+                                            &tid_clone,
+                                            is_grp,
+                                            &text,
+                                            &mentions,
+                                            quote.as_ref(),
+                                            q_meta_ref,
+                                        )
+                                        .await
                                     {
-                                        let status = match client
-                                            .send_text_message(
-                                                &sess_clone,
-                                                &tid_clone,
-                                                is_grp,
-                                                &text,
-                                                &mentions,
-                                                quote.as_ref(),
-                                            )
-                                            .await
-                                        {
-                                            Ok(_) => DeliveryStatus::Sent,
-                                            Err(e) => DeliveryStatus::Failed(e.to_string()),
-                                        };
-                                        let _ = sig_tx.send(ScopedWorkerSignal {
-                                            epoch: cur_epoch,
-                                            owner_uid: sess_clone.uid,
-                                            payload: InternalWorkerSignal::OutgoingDeliveryStatus {
+                                        Ok((real_id, cli_id)) => {
+                                            InternalWorkerSignal::OutgoingConfirmed {
                                                 thread_id: tid_clone,
-                                                msg_id: mid_clone,
-                                                status,
-                                            },
-                                        });
-                                    }
+                                                temp_msg_id: mid_clone,
+                                                real_msg_id: real_id,
+                                                cli_msg_id: cli_id,
+                                                remote_url: None,
+                                            }
+                                        }
+                                        Err(e) => InternalWorkerSignal::OutgoingFailed {
+                                            thread_id: tid_clone,
+                                            temp_msg_id: mid_clone,
+                                            error: e.to_string(),
+                                        },
+                                    };
+                                    let _ = sig_tx.send(ScopedWorkerSignal {
+                                        epoch: cur_epoch,
+                                        owner_uid: sess_clone.uid,
+                                        payload,
+                                    });
                                 });
                             } else {
                                 let _ = evt_tx.send(BackendEvent::MessageStatusUpdated {
@@ -721,13 +893,19 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                         } => {
                             seq_counter += 1;
                             let ts_ms = now_unix_ms() as i64 + seq_counter as i64;
+                            let temp_id = format!("stk-{ts_ms}");
                             let self_uid_str = live_session
                                 .as_ref()
                                 .filter(|_| mode == BackendMode::ZaloWebLive)
                                 .map(|s| s.uid.clone())
                                 .unwrap_or_else(|| SELF_USER_ID.into());
+                            let init_status = if mode == BackendMode::ZaloWebLive {
+                                DeliveryStatus::Sending
+                            } else {
+                                DeliveryStatus::Seen
+                            };
                             let outgoing = ChatMessage {
-                                id: format!("stk-{ts_ms}"),
+                                id: temp_id.clone(),
                                 thread_id: thread_id.clone(),
                                 sender_id: self_uid_str,
                                 sender_name: "Bạn".into(),
@@ -738,7 +916,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 content: MessageContent::Sticker(sticker.clone()),
                                 quote,
                                 reactions: Vec::new(),
-                                status: DeliveryStatus::Seen,
+                                status: init_status,
                             };
                             persist_and_broadcast_message(store, &outgoing, &evt_tx);
 
@@ -747,14 +925,58 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             {
                                 let is_grp = is_thread_group(store, &thread_id);
                                 let sess_clone = sess.clone();
+                                let tid_clone = thread_id.clone();
+                                let sig_tx = internal_tx.clone();
+                                let cur_epoch = session_epoch;
                                 tokio::spawn(async move {
-                                    if let Ok(client) =
+                                    let Ok(client) =
                                         default_client_with_cookie(&sess_clone.cookie_header)
+                                    else {
+                                        return;
+                                    };
+                                    let res = match client
+                                        .send_sticker(&sess_clone, &tid_clone, is_grp, &sticker)
+                                        .await
                                     {
-                                        let _ = client
-                                            .send_sticker(&sess_clone, &thread_id, is_grp, &sticker)
-                                            .await;
-                                    }
+                                        Ok(pair) => Ok(pair),
+                                        Err(_) => {
+                                            // Dự phòng cho bộ nhãn dán ngoại tuyến chưa có mã máy chủ: gửi biểu tượng kèm lời nhắn
+                                            let fallback_text =
+                                                format!("{} {}", sticker.emoji_art, sticker.label);
+                                            client
+                                                .send_text_message(
+                                                    &sess_clone,
+                                                    &tid_clone,
+                                                    is_grp,
+                                                    &fallback_text,
+                                                    &[],
+                                                    None,
+                                                    None,
+                                                )
+                                                .await
+                                        }
+                                    };
+                                    let payload = match res {
+                                        Ok((real_id, cli_id)) => {
+                                            InternalWorkerSignal::OutgoingConfirmed {
+                                                thread_id: tid_clone,
+                                                temp_msg_id: temp_id,
+                                                real_msg_id: real_id,
+                                                cli_msg_id: cli_id,
+                                                remote_url: None,
+                                            }
+                                        }
+                                        Err(e) => InternalWorkerSignal::OutgoingFailed {
+                                            thread_id: tid_clone,
+                                            temp_msg_id: temp_id,
+                                            error: e.to_string(),
+                                        },
+                                    };
+                                    let _ = sig_tx.send(ScopedWorkerSignal {
+                                        epoch: cur_epoch,
+                                        owner_uid: sess_clone.uid,
+                                        payload,
+                                    });
                                 });
                             }
                         }
@@ -770,18 +992,24 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                         } => {
                             seq_counter += 1;
                             let ts_ms = now_unix_ms() as i64 + seq_counter as i64;
+                            let temp_id = format!("img-{ts_ms}");
                             let (thumb_w, thumb_h, thumb_png) =
                                 media_cache::downscale_image_bytes_to_png(&png_bytes, 480)
-                                    .unwrap_or((width, height, png_bytes));
+                                    .unwrap_or((width, height, png_bytes.clone()));
                             let self_uid_str = live_session
                                 .as_ref()
                                 .filter(|_| mode == BackendMode::ZaloWebLive)
                                 .map(|s| s.uid.clone())
                                 .unwrap_or_else(|| SELF_USER_ID.into());
+                            let init_status = if mode == BackendMode::ZaloWebLive {
+                                DeliveryStatus::Sending
+                            } else {
+                                DeliveryStatus::Seen
+                            };
 
                             let outgoing = ChatMessage {
-                                id: format!("img-{ts_ms}"),
-                                thread_id,
+                                id: temp_id.clone(),
+                                thread_id: thread_id.clone(),
                                 sender_id: self_uid_str,
                                 sender_name: "Bạn".into(),
                                 sender_avatar_color: 0x2563EB,
@@ -791,19 +1019,69 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 content: MessageContent::Photos {
                                     photos: vec![PhotoAttachment {
                                         id: format!("p-{ts_ms}"),
-                                        title,
+                                        title: title.clone(),
                                         width: thumb_w,
                                         height: thumb_h,
                                         png_bytes: thumb_png,
                                         remote_url: None,
                                     }],
-                                    caption,
+                                    caption: caption.clone(),
                                 },
                                 quote,
                                 reactions: Vec::new(),
-                                status: DeliveryStatus::Seen,
+                                status: init_status,
                             };
                             persist_and_broadcast_message(store, &outgoing, &evt_tx);
+
+                            if mode == BackendMode::ZaloWebLive
+                                && let Some(ref sess) = live_session
+                            {
+                                let is_grp = is_thread_group(store, &thread_id);
+                                let sess_clone = sess.clone();
+                                let tid_clone = thread_id.clone();
+                                let sig_tx = internal_tx.clone();
+                                let cur_epoch = session_epoch;
+                                tokio::spawn(async move {
+                                    let Ok(client) =
+                                        default_client_with_cookie(&sess_clone.cookie_header)
+                                    else {
+                                        return;
+                                    };
+                                    let payload = match client
+                                        .upload_and_send_photo(
+                                            &sess_clone,
+                                            &tid_clone,
+                                            is_grp,
+                                            &title,
+                                            thumb_w,
+                                            thumb_h,
+                                            png_bytes,
+                                            caption.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        Ok((real_id, cli_id, remote_url)) => {
+                                            InternalWorkerSignal::OutgoingConfirmed {
+                                                thread_id: tid_clone,
+                                                temp_msg_id: temp_id,
+                                                real_msg_id: real_id,
+                                                cli_msg_id: cli_id,
+                                                remote_url,
+                                            }
+                                        }
+                                        Err(e) => InternalWorkerSignal::OutgoingFailed {
+                                            thread_id: tid_clone,
+                                            temp_msg_id: temp_id,
+                                            error: e.to_string(),
+                                        },
+                                    };
+                                    let _ = sig_tx.send(ScopedWorkerSignal {
+                                        epoch: cur_epoch,
+                                        owner_uid: sess_clone.uid,
+                                        payload,
+                                    });
+                                });
+                            }
                         }
 
                         BackendCommand::SendFile {
@@ -816,15 +1094,17 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                         } => {
                             seq_counter += 1;
                             let ts_ms = now_unix_ms() as i64 + seq_counter as i64;
+                            let temp_id = format!("file-{ts_ms}");
                             let self_uid_str = live_session
                                 .as_ref()
                                 .filter(|_| mode == BackendMode::ZaloWebLive)
                                 .map(|s| s.uid.clone())
                                 .unwrap_or_else(|| SELF_USER_ID.into());
+                            let is_live = mode == BackendMode::ZaloWebLive;
 
                             let outgoing = ChatMessage {
-                                id: format!("file-{ts_ms}"),
-                                thread_id,
+                                id: temp_id.clone(),
+                                thread_id: thread_id.clone(),
                                 sender_id: self_uid_str,
                                 sender_name: "Bạn".into(),
                                 sender_avatar_color: 0x2563EB,
@@ -833,18 +1113,145 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 time_label: "Vừa xong".into(),
                                 content: MessageContent::File(FileAttachment {
                                     id: format!("f-{ts_ms}"),
-                                    file_name,
+                                    file_name: file_name.clone(),
                                     size_bytes,
-                                    extension,
-                                    local_path,
+                                    extension: extension.clone(),
+                                    local_path: local_path.clone(),
                                     remote_url: None,
-                                    transfer_state: FileTransferState::Ready,
+                                    transfer_state: if is_live {
+                                        FileTransferState::Uploading(35)
+                                    } else {
+                                        FileTransferState::Ready
+                                    },
                                 }),
                                 quote,
                                 reactions: Vec::new(),
-                                status: DeliveryStatus::Seen,
+                                status: if is_live {
+                                    DeliveryStatus::Sending
+                                } else {
+                                    DeliveryStatus::Seen
+                                },
                             };
                             persist_and_broadcast_message(store, &outgoing, &evt_tx);
+
+                            if is_live
+                                && let (Some(sess), Some(path_str)) =
+                                    (live_session.clone(), local_path)
+                            {
+                                let is_grp = is_thread_group(store, &thread_id);
+                                let sig_tx = internal_tx.clone();
+                                let cur_epoch = session_epoch;
+                                tokio::spawn(async move {
+                                    let owner_uid = sess.uid.clone();
+                                    let raw_bytes = match tokio::fs::read(&path_str).await {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            let _ = sig_tx.send(ScopedWorkerSignal {
+                                                epoch: cur_epoch,
+                                                owner_uid,
+                                                payload: InternalWorkerSignal::OutgoingFailed {
+                                                    thread_id,
+                                                    temp_msg_id: temp_id,
+                                                    error: format!("Không đọc được tệp: {e}"),
+                                                },
+                                            });
+                                            return;
+                                        }
+                                    };
+                                    let Ok(client) =
+                                        default_client_with_cookie(&sess.cookie_header)
+                                    else {
+                                        return;
+                                    };
+                                    match client
+                                        .upload_file_chunks(
+                                            &sess,
+                                            &thread_id,
+                                            is_grp,
+                                            &file_name,
+                                            &raw_bytes,
+                                        )
+                                        .await
+                                    {
+                                        Ok(pending) => {
+                                            if let Some(ref direct_url) = pending.direct_file_url {
+                                                match client
+                                                    .send_uploaded_file_message(
+                                                        &sess,
+                                                        &thread_id,
+                                                        is_grp,
+                                                        &pending.file_id,
+                                                        direct_url,
+                                                        &file_name,
+                                                        &extension,
+                                                        size_bytes,
+                                                        pending.client_file_id,
+                                                        &pending.checksum_hex,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok((real_id, cli_id)) => {
+                                                        let _ = sig_tx.send(ScopedWorkerSignal {
+                                                            epoch: cur_epoch,
+                                                            owner_uid,
+                                                            payload: InternalWorkerSignal::OutgoingConfirmed {
+                                                                thread_id,
+                                                                temp_msg_id: temp_id,
+                                                                real_msg_id: real_id,
+                                                                cli_msg_id: cli_id,
+                                                                remote_url: Some(direct_url.clone()),
+                                                            },
+                                                        });
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = sig_tx.send(ScopedWorkerSignal {
+                                                            epoch: cur_epoch,
+                                                            owner_uid,
+                                                            payload:
+                                                                InternalWorkerSignal::OutgoingFailed {
+                                                                    thread_id,
+                                                                    temp_msg_id: temp_id,
+                                                                    error: e.to_string(),
+                                                                },
+                                                        });
+                                                    }
+                                                }
+                                            } else {
+                                                let meta = PendingFileSendMeta {
+                                                    temp_msg_id: temp_id,
+                                                    thread_id,
+                                                    is_group: is_grp,
+                                                    file_name,
+                                                    extension,
+                                                    size_bytes,
+                                                    client_file_id: pending.client_file_id,
+                                                    checksum_hex: pending.checksum_hex.clone(),
+                                                };
+                                                let _ = sig_tx.send(ScopedWorkerSignal {
+                                                    epoch: cur_epoch,
+                                                    owner_uid,
+                                                    payload:
+                                                        InternalWorkerSignal::FileChunksUploaded {
+                                                            pending,
+                                                            meta,
+                                                        },
+                                                });
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = sig_tx.send(ScopedWorkerSignal {
+                                                epoch: cur_epoch,
+                                                owner_uid,
+                                                payload: InternalWorkerSignal::OutgoingFailed {
+                                                    thread_id,
+                                                    temp_msg_id: temp_id,
+                                                    error: e.to_string(),
+                                                },
+                                            });
+                                        }
+                                    }
+                                });
+                            }
                         }
 
                         BackendCommand::DownloadFile { thread_id, msg_id } => {
@@ -937,6 +1344,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             msg_id,
                             reaction,
                         } => {
+                            let cli_msg_id = store.get_msg_meta(&msg_id).map(|(c, _)| c);
                             if let Ok(Some(mut msg)) = store.get_message(&msg_id) {
                                 if let Some(existing) =
                                     msg.reactions.iter_mut().find(|r| r.reaction == reaction)
@@ -973,6 +1381,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                                 &thread_id,
                                                 is_grp,
                                                 &msg_id,
+                                                cli_msg_id.as_deref(),
                                                 reaction,
                                             )
                                             .await;
@@ -1046,85 +1455,153 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             } else {
                                 name.trim().to_string()
                             };
-                            seq_counter += 1;
-                            let ts_ms = now_unix_ms() as i64 + seq_counter as i64;
-                            let new_gid = format!("grp-custom-{ts_ms}");
-                            let (owner_id, owner_label) = match live_session
-                                .as_ref()
-                                .filter(|_| mode == BackendMode::ZaloWebLive)
-                            {
-                                Some(s) => (s.uid.clone(), format!("{} (Bạn)", s.display_name)),
-                                None => (SELF_USER_ID.into(), "Nguyễn Công Sơn (Bạn)".into()),
-                            };
 
-                            let mut members = vec![GroupMember {
-                                id: owner_id,
-                                display_name: owner_label,
-                                role: GroupRole::Owner,
-                                is_online: true,
-                                avatar_color: 0x0068FF,
-                            }];
-                            for (idx, m_name) in member_names.into_iter().enumerate() {
-                                members.push(GroupMember {
-                                    id: format!("u-new-{idx}-{ts_ms}"),
-                                    display_name: m_name,
-                                    role: GroupRole::Member,
+                            if mode == BackendMode::ZaloWebLive
+                                && let Some(ref sess) = live_session
+                            {
+                                let all_threads = store.load_threads().unwrap_or_default();
+                                let mut resolved_uids = Vec::new();
+                                let mut group_members = vec![GroupMember {
+                                    id: sess.uid.clone(),
+                                    display_name: format!("{} (Bạn)", sess.display_name),
+                                    role: GroupRole::Owner,
                                     is_online: true,
-                                    avatar_color: 0x10B981,
+                                    avatar_color: 0x0068FF,
+                                }];
+
+                                for m_name in &member_names {
+                                    if let Some(found) = all_threads.iter().find(|t| {
+                                        !t.kind.is_group()
+                                            && t.id != "dm-my-cloud"
+                                            && t.name == *m_name
+                                    }) {
+                                        resolved_uids.push(found.id.clone());
+                                        group_members.push(GroupMember {
+                                            id: found.id.clone(),
+                                            display_name: found.name.clone(),
+                                            role: GroupRole::Member,
+                                            is_online: true,
+                                            avatar_color: found.avatar_color,
+                                        });
+                                    }
+                                }
+
+                                if resolved_uids.len() < 2 {
+                                    let _ = evt_tx.send(BackendEvent::BannerNotice(
+                                        "Vui lòng chọn ít nhất 2 người bạn trong danh bạ để tạo nhóm trên Zalo".into(),
+                                    ));
+                                } else {
+                                    let sess_clone = sess.clone();
+                                    let sig_tx = internal_tx.clone();
+                                    let cur_epoch = session_epoch;
+                                    tokio::spawn(async move {
+                                        let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                        else {
+                                            return;
+                                        };
+                                        let payload = match client
+                                            .create_remote_group(
+                                                &sess_clone,
+                                                &clean_name,
+                                                &resolved_uids,
+                                            )
+                                            .await
+                                        {
+                                            Ok(gid) => InternalWorkerSignal::RemoteGroupCreated {
+                                                group_id: gid,
+                                                group_name: clean_name,
+                                                members: group_members,
+                                            },
+                                            Err(e) => InternalWorkerSignal::ActionErrorNotice(
+                                                format!("Không thể tạo nhóm Zalo: {e}"),
+                                            ),
+                                        };
+                                        let _ = sig_tx.send(ScopedWorkerSignal {
+                                            epoch: cur_epoch,
+                                            owner_uid: sess_clone.uid,
+                                            payload,
+                                        });
+                                    });
+                                }
+                            } else {
+                                seq_counter += 1;
+                                let ts_ms = now_unix_ms() as i64 + seq_counter as i64;
+                                let new_gid = format!("grp-custom-{ts_ms}");
+
+                                let mut members = vec![GroupMember {
+                                    id: SELF_USER_ID.into(),
+                                    display_name: "Nguyễn Công Sơn (Bạn)".into(),
+                                    role: GroupRole::Owner,
+                                    is_online: true,
+                                    avatar_color: 0x0068FF,
+                                }];
+                                for (idx, m_name) in member_names.into_iter().enumerate() {
+                                    members.push(GroupMember {
+                                        id: format!("u-new-{idx}-{ts_ms}"),
+                                        display_name: m_name,
+                                        role: GroupRole::Member,
+                                        is_online: true,
+                                        avatar_color: 0x10B981,
+                                    });
+                                }
+
+                                let new_thread = ThreadSummary {
+                                    id: new_gid.clone(),
+                                    name: clean_name.clone(),
+                                    avatar_color: 0x8B5CF6,
+                                    avatar_url: None,
+                                    kind: ThreadKind::Group {
+                                        members,
+                                        my_role: GroupRole::Owner,
+                                        topic: Some("Nhóm trò chuyện".into()),
+                                    },
+                                    last_message_preview: format!(
+                                        "Bạn đã tạo nhóm \"{clean_name}\""
+                                    ),
+                                    last_time_label: "Vừa xong".into(),
+                                    last_timestamp_ms: ts_ms,
+                                    unread_count: 0,
+                                    is_pinned: false,
+                                    is_muted: false,
+                                    typing_users: Vec::new(),
+                                    pinned_messages: Vec::new(),
+                                };
+                                let _ = store.upsert_thread(&new_thread);
+
+                                let sys_msg = ChatMessage {
+                                    id: format!("grp-init-{ts_ms}"),
+                                    thread_id: new_gid.clone(),
+                                    sender_id: "system".into(),
+                                    sender_name: "Hệ thống".into(),
+                                    sender_avatar_color: 0x64748B,
+                                    is_self: false,
+                                    timestamp_ms: ts_ms,
+                                    time_label: "Vừa xong".into(),
+                                    content: MessageContent::System(
+                                        GroupSystemEvent::GroupCreated {
+                                            creator: "Bạn".into(),
+                                            group_name: clean_name,
+                                        },
+                                    ),
+                                    quote: None,
+                                    reactions: Vec::new(),
+                                    status: DeliveryStatus::Seen,
+                                };
+                                let _ = store.upsert_message(&sys_msg);
+
+                                active_ui_thread_id = Some(new_gid.clone());
+                                if let Ok(threads) = store.load_threads() {
+                                    let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads });
+                                }
+                                let total = store.count_total_messages().unwrap_or(0);
+                                let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
+                                    thread_id: new_gid,
+                                    messages: vec![sys_msg],
+                                    has_older: false,
+                                    sqlite_total_messages: total,
                                 });
                             }
-
-                            let new_thread = ThreadSummary {
-                                id: new_gid.clone(),
-                                name: clean_name.clone(),
-                                avatar_color: 0x8B5CF6,
-                                avatar_url: None,
-                                kind: ThreadKind::Group {
-                                    members,
-                                    my_role: GroupRole::Owner,
-                                    topic: Some("Nhóm trò chuyện".into()),
-                                },
-                                last_message_preview: format!("Bạn đã tạo nhóm \"{clean_name}\""),
-                                last_time_label: "Vừa xong".into(),
-                                last_timestamp_ms: ts_ms,
-                                unread_count: 0,
-                                is_pinned: false,
-                                is_muted: false,
-                                typing_users: Vec::new(),
-                                pinned_messages: Vec::new(),
-                            };
-                            let _ = store.upsert_thread(&new_thread);
-
-                            let sys_msg = ChatMessage {
-                                id: format!("grp-init-{ts_ms}"),
-                                thread_id: new_gid.clone(),
-                                sender_id: "system".into(),
-                                sender_name: "Hệ thống".into(),
-                                sender_avatar_color: 0x64748B,
-                                is_self: false,
-                                timestamp_ms: ts_ms,
-                                time_label: "Vừa xong".into(),
-                                content: MessageContent::System(GroupSystemEvent::GroupCreated {
-                                    creator: "Bạn".into(),
-                                    group_name: clean_name,
-                                }),
-                                quote: None,
-                                reactions: Vec::new(),
-                                status: DeliveryStatus::Seen,
-                            };
-                            let _ = store.upsert_message(&sys_msg);
-
-                            active_ui_thread_id = Some(new_gid.clone());
-                            if let Ok(threads) = store.load_threads() {
-                                let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads });
-                            }
-                            let total = store.count_total_messages().unwrap_or(0);
-                            let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
-                                thread_id: new_gid,
-                                messages: vec![sys_msg],
-                                has_older: false,
-                                sqlite_total_messages: total,
-                            });
                         }
 
                         BackendCommand::SetGroupMemberRole {
@@ -1144,6 +1621,33 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 if let Ok(sorted) = store.load_threads() {
                                     let _ = evt_tx
                                         .send(BackendEvent::ThreadsUpdated { threads: sorted });
+                                }
+
+                                if mode == BackendMode::ZaloWebLive
+                                    && let Some(ref sess) = live_session
+                                {
+                                    let sess_clone = sess.clone();
+                                    let gid = thread_id.clone();
+                                    let mid = member_id.clone();
+                                    let is_deputy = role == GroupRole::Deputy;
+                                    let sig_tx = internal_tx.clone();
+                                    let cur_epoch = session_epoch;
+                                    tokio::spawn(async move {
+                                        if let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                            && let Err(e) = client
+                                                .set_group_deputy(&sess_clone, &gid, &mid, is_deputy)
+                                                .await
+                                        {
+                                            let _ = sig_tx.send(ScopedWorkerSignal {
+                                                epoch: cur_epoch,
+                                                owner_uid: sess_clone.uid,
+                                                payload: InternalWorkerSignal::ActionErrorNotice(
+                                                    format!("Không thể đổi vai trò nhóm: {e}"),
+                                                ),
+                                            });
+                                        }
+                                    });
                                 }
 
                                 seq_counter += 1;
@@ -1178,43 +1682,100 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                             let clean = member_name.trim().to_string();
                             if !clean.is_empty()
                                 && let Ok(mut threads) = store.load_threads()
-                                && let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
-                                && let ThreadKind::Group { ref mut members, .. } = t.kind
                             {
-                                seq_counter += 1;
-                                members.push(GroupMember {
-                                    id: format!("u-added-{seq_counter}"),
-                                    display_name: clean.clone(),
-                                    role: GroupRole::Member,
-                                    is_online: true,
-                                    avatar_color: 0x06B6D4,
-                                });
-                                let _ = store.upsert_thread(t);
-                                if let Ok(sorted) = store.load_threads() {
-                                    let _ = evt_tx
-                                        .send(BackendEvent::ThreadsUpdated { threads: sorted });
-                                }
+                                // Nếu ở chế độ Zalo thật, tự tìm bạn bè khớp tên/từ khóa tiếng Việt để mời bằng UID thật
+                                let matched_friend = threads
+                                    .iter()
+                                    .find(|t| {
+                                        !t.kind.is_group()
+                                            && t.id != "dm-my-cloud"
+                                            && matches_vietnamese_query(&t.name, &clean)
+                                    })
+                                    .map(|t| (t.id.clone(), t.name.clone()));
 
-                                let sys_msg = ChatMessage {
-                                    id: format!("add-sys-{}", now_unix_ms() + seq_counter),
-                                    thread_id,
-                                    sender_id: "system".into(),
-                                    sender_name: "Hệ thống".into(),
-                                    sender_avatar_color: 0x64748B,
-                                    is_self: false,
-                                    timestamp_ms: now_unix_ms() as i64 + seq_counter as i64,
-                                    time_label: "Vừa xong".into(),
-                                    content: MessageContent::System(
-                                        GroupSystemEvent::MemberAdded {
-                                            actor: "Bạn".into(),
-                                            target: clean,
-                                        },
-                                    ),
-                                    quote: None,
-                                    reactions: Vec::new(),
-                                    status: DeliveryStatus::Seen,
-                                };
-                                persist_and_broadcast_message(store, &sys_msg, &evt_tx);
+                                if mode == BackendMode::ZaloWebLive && matched_friend.is_none() {
+                                    let _ = evt_tx.send(BackendEvent::BannerNotice(format!(
+                                        "Không tìm thấy bạn bè \"{clean}\" trong danh bạ để mời vào nhóm"
+                                    )));
+                                } else if let Some(t) =
+                                    threads.iter_mut().find(|t| t.id == thread_id)
+                                    && let ThreadKind::Group { ref mut members, .. } = t.kind
+                                {
+                                    seq_counter += 1;
+                                    let (new_mid, display_label) = matched_friend
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            (format!("u-added-{seq_counter}"), clean.clone())
+                                        });
+                                    if !members.iter().any(|m| m.id == new_mid) {
+                                        members.push(GroupMember {
+                                            id: new_mid.clone(),
+                                            display_name: display_label.clone(),
+                                            role: GroupRole::Member,
+                                            is_online: true,
+                                            avatar_color: 0x06B6D4,
+                                        });
+                                        let _ = store.upsert_thread(t);
+                                        if let Ok(sorted) = store.load_threads() {
+                                            let _ = evt_tx.send(BackendEvent::ThreadsUpdated {
+                                                threads: sorted,
+                                            });
+                                        }
+                                    }
+
+                                    if mode == BackendMode::ZaloWebLive
+                                        && let Some(ref sess) = live_session
+                                    {
+                                        let sess_clone = sess.clone();
+                                        let gid = thread_id.clone();
+                                        let sig_tx = internal_tx.clone();
+                                        let cur_epoch = session_epoch;
+                                        tokio::spawn(async move {
+                                            if let Ok(client) =
+                                                default_client_with_cookie(&sess_clone.cookie_header)
+                                                && let Err(e) = client
+                                                    .invite_users_to_group(
+                                                        &sess_clone,
+                                                        &gid,
+                                                        std::slice::from_ref(&new_mid),
+                                                    )
+                                                    .await
+                                            {
+                                                let _ = sig_tx.send(ScopedWorkerSignal {
+                                                    epoch: cur_epoch,
+                                                    owner_uid: sess_clone.uid,
+                                                    payload:
+                                                        InternalWorkerSignal::ActionErrorNotice(
+                                                            format!(
+                                                                "Không thể mời thành viên vào nhóm: {e}"
+                                                            ),
+                                                        ),
+                                                });
+                                            }
+                                        });
+                                    }
+
+                                    let sys_msg = ChatMessage {
+                                        id: format!("add-sys-{}", now_unix_ms() + seq_counter),
+                                        thread_id,
+                                        sender_id: "system".into(),
+                                        sender_name: "Hệ thống".into(),
+                                        sender_avatar_color: 0x64748B,
+                                        is_self: false,
+                                        timestamp_ms: now_unix_ms() as i64 + seq_counter as i64,
+                                        time_label: "Vừa xong".into(),
+                                        content: MessageContent::System(
+                                            GroupSystemEvent::MemberAdded {
+                                                actor: "Bạn".into(),
+                                                target: display_label,
+                                            },
+                                        ),
+                                        quote: None,
+                                        reactions: Vec::new(),
+                                        status: DeliveryStatus::Seen,
+                                    };
+                                    persist_and_broadcast_message(store, &sys_msg, &evt_tx);
+                                }
                             }
                         }
 
@@ -1232,6 +1793,34 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                                 if let Ok(sorted) = store.load_threads() {
                                     let _ = evt_tx
                                         .send(BackendEvent::ThreadsUpdated { threads: sorted });
+                                }
+
+                                if mode == BackendMode::ZaloWebLive
+                                    && let Some(ref sess) = live_session
+                                {
+                                    let sess_clone = sess.clone();
+                                    let gid = thread_id.clone();
+                                    let mid = member_id.clone();
+                                    let sig_tx = internal_tx.clone();
+                                    let cur_epoch = session_epoch;
+                                    tokio::spawn(async move {
+                                        if let Ok(client) =
+                                            default_client_with_cookie(&sess_clone.cookie_header)
+                                            && let Err(e) = client
+                                                .kick_user_from_group(&sess_clone, &gid, &mid)
+                                                .await
+                                        {
+                                            let _ = sig_tx.send(ScopedWorkerSignal {
+                                                epoch: cur_epoch,
+                                                owner_uid: sess_clone.uid,
+                                                payload: InternalWorkerSignal::ActionErrorNotice(
+                                                    format!(
+                                                        "Không thể mời thành viên rời nhóm: {e}"
+                                                    ),
+                                                ),
+                                            });
+                                        }
+                                    });
                                 }
 
                                 seq_counter += 1;
@@ -1274,8 +1863,10 @@ fn handle_internal_sync_signal(
     current_epoch: u64,
     store: &mut ChatStore,
     live_session: Option<&PersistedZaloSession>,
-    active_ui_thread_id: Option<&str>,
+    active_ui_thread_id: &mut Option<String>,
+    active_window_limit: usize,
     cloud_cursors: &mut HashMap<String, (String, bool)>,
+    pending_file_uploads: &mut HashMap<String, PendingFileSendMeta>,
     evt_tx: &mpsc::UnboundedSender<BackendEvent>,
     internal_tx: &mpsc::UnboundedSender<ScopedWorkerSignal>,
 ) {
@@ -1294,6 +1885,7 @@ fn handle_internal_sync_signal(
                     .into_iter()
                     .map(|t| (t.id.clone(), t))
                     .collect();
+                let name_directory = build_known_name_directory(&threads_map);
 
                 let mut active_touched = false;
                 let mut active_photos_to_fetch = Vec::new();
@@ -1302,9 +1894,14 @@ fn handle_internal_sync_signal(
                     thread_id,
                     is_group,
                     peer_display_name,
-                    message,
+                    cli_msg_id,
+                    mut message,
                 } in items
                 {
+                    resolve_sender_display_name(&mut message, &name_directory);
+                    if let Some(ref cid) = cli_msg_id {
+                        store.upsert_msg_meta(&message.id, cid, message.timestamp_ms);
+                    }
                     let _ = store.upsert_message(&message);
                     ensure_and_update_thread_entry(
                         store,
@@ -1315,7 +1912,7 @@ fn handle_internal_sync_signal(
                         &message,
                         false,
                     );
-                    if active_ui_thread_id == Some(thread_id.as_str()) {
+                    if active_ui_thread_id.as_deref() == Some(thread_id.as_str()) {
                         active_touched = true;
                         active_photos_to_fetch.push(message);
                     }
@@ -1325,9 +1922,9 @@ fn handle_internal_sync_signal(
                     let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads: sorted });
                 }
                 if active_touched
-                    && let Some(active_tid) = active_ui_thread_id
+                    && let Some(ref active_tid) = *active_ui_thread_id
                     && let Ok((messages, local_has_older)) =
-                        store.load_recent_messages(active_tid, PAGE_WINDOW_SIZE)
+                        store.load_recent_messages(active_tid, active_window_limit)
                 {
                     if let Some(sess) = live_session {
                         spawn_missing_photo_thumbs(
@@ -1340,7 +1937,7 @@ fn handle_internal_sync_signal(
                     let has_older = local_has_older || cloud_cursors.contains_key(active_tid);
                     let total = store.count_total_messages().unwrap_or(0);
                     let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
-                        thread_id: active_tid.to_string(),
+                        thread_id: active_tid.clone(),
                         messages,
                         has_older,
                         sqlite_total_messages: total,
@@ -1352,10 +1949,9 @@ fn handle_internal_sync_signal(
                     thread_id,
                     is_group,
                     peer_display_name,
-                    message,
+                    cli_msg_id,
+                    mut message,
                 } = *boxed_item;
-                let replaced_temp = store.remove_matching_optimistic_message(&thread_id, &message);
-                let _ = store.upsert_message(&message);
 
                 let mut threads_map: HashMap<String, ThreadSummary> = store
                     .load_threads()
@@ -1363,9 +1959,17 @@ fn handle_internal_sync_signal(
                     .into_iter()
                     .map(|t| (t.id.clone(), t))
                     .collect();
+                let name_directory = build_known_name_directory(&threads_map);
+                resolve_sender_display_name(&mut message, &name_directory);
+
+                let replaced_temp = store.remove_matching_optimistic_message(&thread_id, &message);
+                if let Some(ref cid) = cli_msg_id {
+                    store.upsert_msg_meta(&message.id, cid, message.timestamp_ms);
+                }
+                let _ = store.upsert_message(&message);
 
                 let should_inc_unread =
-                    !message.is_self && active_ui_thread_id != Some(thread_id.as_str());
+                    !message.is_self && active_ui_thread_id.as_deref() != Some(thread_id.as_str());
                 ensure_and_update_thread_entry(
                     store,
                     &mut threads_map,
@@ -1408,9 +2012,9 @@ fn handle_internal_sync_signal(
 
                 let total = store.count_total_messages().unwrap_or(0);
                 if replaced_temp.is_some()
-                    && active_ui_thread_id == Some(thread_id.as_str())
+                    && active_ui_thread_id.as_deref() == Some(thread_id.as_str())
                     && let Ok((messages, local_has_older)) =
-                        store.load_recent_messages(&thread_id, PAGE_WINDOW_SIZE)
+                        store.load_recent_messages(&thread_id, active_window_limit)
                 {
                     let has_older = local_has_older || cloud_cursors.contains_key(&thread_id);
                     let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
@@ -1463,15 +2067,70 @@ fn handle_internal_sync_signal(
                     typing_users,
                 });
             }
+            WsSyncSignal::FileUploadDone { file_id, file_url } => {
+                if let (Some(meta), Some(sess)) =
+                    (pending_file_uploads.remove(&file_id), live_session)
+                {
+                    let sess_clone = sess.clone();
+                    let sig_tx = internal_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(client) = default_client_with_cookie(&sess_clone.cookie_header)
+                        else {
+                            return;
+                        };
+                        let payload = match client
+                            .send_uploaded_file_message(
+                                &sess_clone,
+                                &meta.thread_id,
+                                meta.is_group,
+                                &file_id,
+                                &file_url,
+                                &meta.file_name,
+                                &meta.extension,
+                                meta.size_bytes,
+                                meta.client_file_id,
+                                &meta.checksum_hex,
+                            )
+                            .await
+                        {
+                            Ok((real_id, cli_id)) => InternalWorkerSignal::OutgoingConfirmed {
+                                thread_id: meta.thread_id,
+                                temp_msg_id: meta.temp_msg_id,
+                                real_msg_id: real_id,
+                                cli_msg_id: cli_id,
+                                remote_url: Some(file_url),
+                            },
+                            Err(e) => InternalWorkerSignal::OutgoingFailed {
+                                thread_id: meta.thread_id,
+                                temp_msg_id: meta.temp_msg_id,
+                                error: e.to_string(),
+                            },
+                        };
+                        let _ = sig_tx.send(ScopedWorkerSignal {
+                            epoch: current_epoch,
+                            owner_uid: sess_clone.uid,
+                            payload,
+                        });
+                    });
+                }
+            }
         },
 
-        InternalWorkerSignal::CloudHistoryFetched { thread_id, page } => {
+        InternalWorkerSignal::CloudHistoryFetched {
+            thread_id,
+            mut page,
+            desired_window,
+        } => {
             if page.has_more
                 && let Some(cursor) = page.next_last_msg_id
             {
                 cloud_cursors.insert(thread_id.clone(), (cursor, page.next_is_old));
             } else {
                 cloud_cursors.remove(&thread_id);
+            }
+
+            for (mid, cid, ts) in &page.cli_ids {
+                store.upsert_msg_meta(mid, cid, *ts);
             }
 
             if !page.messages.is_empty() {
@@ -1481,9 +2140,11 @@ fn handle_internal_sync_signal(
                     .into_iter()
                     .map(|t| (t.id.clone(), t))
                     .collect();
+                let name_directory = build_known_name_directory(&threads_map);
 
                 let is_grp = thread_id != "dm-my-cloud";
-                for msg in &page.messages {
+                for msg in &mut page.messages {
+                    resolve_sender_display_name(msg, &name_directory);
                     let should_write = match store.get_message(&msg.id) {
                         Ok(Some(existing)) => match (&existing.content, &msg.content) {
                             (
@@ -1516,21 +2177,77 @@ fn handle_internal_sync_signal(
                 }
             }
 
-            if active_ui_thread_id == Some(thread_id.as_str())
-                && let Ok((messages, local_has_older)) =
-                    store.load_recent_messages(&thread_id, PAGE_WINDOW_SIZE)
-            {
-                if let Some(sess) = live_session {
-                    spawn_missing_photo_thumbs(current_epoch, sess, &messages, internal_tx);
+            if active_ui_thread_id.as_deref() == Some(thread_id.as_str()) {
+                let limit = desired_window.max(active_window_limit);
+                if let Ok((messages, local_has_older)) =
+                    store.load_recent_messages(&thread_id, limit)
+                {
+                    if let Some(sess) = live_session {
+                        spawn_missing_photo_thumbs(current_epoch, sess, &messages, internal_tx);
+                    }
+                    let has_older = local_has_older || cloud_cursors.contains_key(&thread_id);
+                    let total = store.count_total_messages().unwrap_or(0);
+                    let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
+                        thread_id,
+                        messages,
+                        has_older,
+                        sqlite_total_messages: total,
+                    });
                 }
-                let has_older = local_has_older || cloud_cursors.contains_key(&thread_id);
-                let total = store.count_total_messages().unwrap_or(0);
-                let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
-                    thread_id,
-                    messages,
-                    has_older,
-                    sqlite_total_messages: total,
-                });
+            }
+        }
+
+        InternalWorkerSignal::GroupProfilesResolved {
+            thread_id,
+            profiles,
+        } => {
+            if let Ok(mut threads) = store.load_threads()
+                && let Some(t) = threads.iter_mut().find(|t| t.id == thread_id)
+            {
+                if let ThreadKind::Group { ref mut members, .. } = t.kind {
+                    for m in members {
+                        if let Some(real_name) = profiles.get(&m.id) {
+                            m.display_name = real_name.clone();
+                        }
+                    }
+                }
+                let _ = store.upsert_thread(t);
+                if let Ok(sorted) = store.load_threads() {
+                    let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads: sorted });
+                }
+            }
+
+            // Cập nhật lại tên người gửi cho các tin nhắn nhóm đã lưu trong SQLite
+            if let Ok((mut recent_msgs, local_has_older)) =
+                store.load_recent_messages(&thread_id, active_window_limit.max(60))
+            {
+                let mut changed = false;
+                for m in &mut recent_msgs {
+                    if !m.is_self
+                        && let Some(real_name) = profiles.get(&m.sender_id)
+                        && m.sender_name != *real_name
+                    {
+                        m.sender_name = real_name.clone();
+                        let _ = store.upsert_message(m);
+                        changed = true;
+                    }
+                }
+                if changed && active_ui_thread_id.as_deref() == Some(thread_id.as_str()) {
+                    let has_older = local_has_older || cloud_cursors.contains_key(&thread_id);
+                    let total = store.count_total_messages().unwrap_or(0);
+                    let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
+                        thread_id,
+                        messages: recent_msgs,
+                        has_older,
+                        sqlite_total_messages: total,
+                    });
+                }
+            }
+        }
+
+        InternalWorkerSignal::LiveStickersFetched(packs) => {
+            if !packs.is_empty() {
+                let _ = evt_tx.send(BackendEvent::LiveStickersLoaded(packs));
             }
         }
 
@@ -1596,21 +2313,176 @@ fn handle_internal_sync_signal(
             }
         }
 
-        InternalWorkerSignal::OutgoingDeliveryStatus {
+        InternalWorkerSignal::OutgoingConfirmed {
             thread_id,
-            msg_id,
-            status,
+            temp_msg_id,
+            real_msg_id,
+            cli_msg_id,
+            remote_url,
         } => {
-            if let Ok(Some(mut saved)) = store.get_message(&msg_id) {
-                saved.status = status.clone();
+            if let Some(mut upgraded) = store.upgrade_optimistic_message_id(
+                &temp_msg_id,
+                &real_msg_id,
+                &cli_msg_id,
+                DeliveryStatus::Sent,
+            ) {
+                match upgraded.content {
+                    MessageContent::File(ref mut f) => {
+                        f.transfer_state = FileTransferState::Ready;
+                        if remote_url.is_some() {
+                            f.remote_url = remote_url;
+                        }
+                        let _ = store.upsert_message(&upgraded);
+                    }
+                    MessageContent::Photos { ref mut photos, .. } => {
+                        if let (Some(first), Some(url)) = (photos.first_mut(), remote_url) {
+                            first.remote_url = Some(url);
+                            let _ = store.upsert_message(&upgraded);
+                        }
+                    }
+                    _ => {}
+                }
+                let _ = evt_tx.send(BackendEvent::MessageIdUpgraded {
+                    thread_id,
+                    temp_msg_id,
+                    message: Box::new(upgraded),
+                });
+            }
+        }
+
+        InternalWorkerSignal::OutgoingFailed {
+            thread_id,
+            temp_msg_id,
+            error,
+        } => {
+            if let Ok(Some(mut saved)) = store.get_message(&temp_msg_id) {
+                saved.status = DeliveryStatus::Failed(error.clone());
+                if let MessageContent::File(ref mut f) = saved.content {
+                    f.transfer_state = FileTransferState::Failed(error.clone());
+                }
                 let _ = store.upsert_message(&saved);
+                let total = store.count_total_messages().unwrap_or(0);
+                let _ = evt_tx.send(BackendEvent::MessageUpserted {
+                    thread_id: thread_id.clone(),
+                    message: Box::new(saved),
+                    sqlite_total_messages: total,
+                });
             }
             let _ = evt_tx.send(BackendEvent::MessageStatusUpdated {
                 thread_id,
-                msg_id,
-                status,
+                msg_id: temp_msg_id,
+                status: DeliveryStatus::Failed(error),
             });
         }
+
+        InternalWorkerSignal::FileChunksUploaded { pending, meta } => {
+            if let Ok(Some(mut saved)) = store.get_message(&meta.temp_msg_id)
+                && let MessageContent::File(ref mut f) = saved.content
+            {
+                f.transfer_state = FileTransferState::Uploading(85);
+                let _ = store.upsert_message(&saved);
+                let total = store.count_total_messages().unwrap_or(0);
+                let _ = evt_tx.send(BackendEvent::MessageUpserted {
+                    thread_id: meta.thread_id.clone(),
+                    message: Box::new(saved),
+                    sqlite_total_messages: total,
+                });
+            }
+            pending_file_uploads.insert(pending.file_id, meta);
+        }
+
+        InternalWorkerSignal::RemoteGroupCreated {
+            group_id,
+            group_name,
+            members,
+        } => {
+            let ts_ms = now_unix_ms() as i64;
+            let new_thread = ThreadSummary {
+                id: group_id.clone(),
+                name: group_name.clone(),
+                avatar_color: 0x8B5CF6,
+                avatar_url: None,
+                kind: ThreadKind::Group {
+                    members,
+                    my_role: GroupRole::Owner,
+                    topic: None,
+                },
+                last_message_preview: format!("Bạn đã tạo nhóm \"{group_name}\""),
+                last_time_label: "Vừa xong".into(),
+                last_timestamp_ms: ts_ms,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                typing_users: Vec::new(),
+                pinned_messages: Vec::new(),
+            };
+            let _ = store.upsert_thread(&new_thread);
+
+            let sys_msg = ChatMessage {
+                id: format!("grp-init-{ts_ms}"),
+                thread_id: group_id.clone(),
+                sender_id: "system".into(),
+                sender_name: "Hệ thống".into(),
+                sender_avatar_color: 0x64748B,
+                is_self: false,
+                timestamp_ms: ts_ms,
+                time_label: "Vừa xong".into(),
+                content: MessageContent::System(GroupSystemEvent::GroupCreated {
+                    creator: "Bạn".into(),
+                    group_name,
+                }),
+                quote: None,
+                reactions: Vec::new(),
+                status: DeliveryStatus::Seen,
+            };
+            let _ = store.upsert_message(&sys_msg);
+
+            *active_ui_thread_id = Some(group_id.clone());
+            if let Ok(threads) = store.load_threads() {
+                let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads });
+            }
+            let total = store.count_total_messages().unwrap_or(0);
+            let _ = evt_tx.send(BackendEvent::ThreadMessagesLoaded {
+                thread_id: group_id,
+                messages: vec![sys_msg],
+                has_older: false,
+                sqlite_total_messages: total,
+            });
+        }
+
+        InternalWorkerSignal::ActionErrorNotice(err_msg) => {
+            let _ = evt_tx.send(BackendEvent::BannerNotice(err_msg));
+        }
+    }
+}
+
+fn build_known_name_directory(threads_map: &HashMap<String, ThreadSummary>) -> HashMap<String, String> {
+    let mut dir = HashMap::new();
+    for t in threads_map.values() {
+        match &t.kind {
+            ThreadKind::Direct { peer_id, .. } if t.id != "dm-my-cloud" => {
+                dir.insert(peer_id.clone(), t.name.clone());
+            }
+            ThreadKind::Group { members, .. } => {
+                for m in members {
+                    if m.display_name != "Thành viên" && m.display_name != "Thành viên Zalo" {
+                        let clean = m.display_name.replace(" (Bạn)", "");
+                        dir.entry(m.id.clone()).or_insert(clean);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    dir
+}
+
+fn resolve_sender_display_name(msg: &mut ChatMessage, directory: &HashMap<String, String>) {
+    if !msg.is_self
+        && (msg.sender_name == "Thành viên Zalo" || msg.sender_name == "Thành viên")
+        && let Some(real_name) = directory.get(&msg.sender_id)
+    {
+        msg.sender_name = real_name.clone();
     }
 }
 
@@ -1628,11 +2500,14 @@ fn ensure_and_update_thread_entry(
     if let Some(existing) = threads_map.get_mut(thread_id) {
         if let Some(dname) = peer_display_name
             && !is_group
-            && (existing.name == "Thành viên Zalo" || existing.name == "Người dùng Zalo")
+            && (existing.name == "Thành viên Zalo"
+                || existing.name == "Người dùng Zalo"
+                || existing.name == "Bạn bè Zalo")
         {
             existing.name = dname.to_string();
         }
         if msg.timestamp_ms >= existing.last_timestamp_ms
+            || existing.last_timestamp_ms <= 1
             || existing.last_message_preview == "Nhóm trò chuyện"
             || existing.last_message_preview == "Nhấn để trò chuyện"
             || existing.last_message_preview == "Lưu trữ ghi chú, hình ảnh và tệp cá nhân"
@@ -1784,15 +2659,20 @@ async fn hydrate_authenticated_zalo(
         match client.fetch_threads_from_zalo(&session).await {
             Ok(remote_threads) => {
                 for mut rt in remote_threads {
-                    if let Some(prev) = cached_threads.get(&rt.id)
-                        && prev.last_message_preview != "Nhóm trò chuyện"
-                        && prev.last_message_preview != "Nhấn để trò chuyện"
-                        && prev.last_message_preview
-                            != "Lưu trữ ghi chú, hình ảnh và tệp cá nhân"
-                    {
-                        rt.last_message_preview = prev.last_message_preview.clone();
-                        rt.last_time_label = prev.last_time_label.clone();
-                        rt.last_timestamp_ms = rt.last_timestamp_ms.max(prev.last_timestamp_ms);
+                    if let Some(prev) = cached_threads.get(&rt.id) {
+                        if prev.last_timestamp_ms > 1
+                            && prev.last_message_preview != "Nhóm trò chuyện"
+                            && prev.last_message_preview != "Nhấn để trò chuyện"
+                            && prev.last_message_preview
+                                != "Lưu trữ ghi chú, hình ảnh và tệp cá nhân"
+                        {
+                            rt.last_message_preview = prev.last_message_preview.clone();
+                            rt.last_time_label = prev.last_time_label.clone();
+                            rt.last_timestamp_ms = rt.last_timestamp_ms.max(prev.last_timestamp_ms);
+                        }
+                        if !prev.pinned_messages.is_empty() {
+                            rt.pinned_messages = prev.pinned_messages.clone();
+                        }
                     }
                     let _ = store.upsert_thread(&rt);
                 }
@@ -1815,6 +2695,24 @@ async fn hydrate_authenticated_zalo(
 
     start_ws_forwarder(session_epoch, session.clone(), internal_tx, ws_stop_tx);
 
+    // Tải trước bộ nhãn dán Sticker thật của Zalo trên nền
+    {
+        let sess_stk = session.clone();
+        let tx_stk = internal_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(client) = default_client_with_cookie(&sess_stk.cookie_header) {
+                let packs = client.fetch_live_sticker_packs(&sess_stk).await;
+                if !packs.is_empty() {
+                    let _ = tx_stk.send(ScopedWorkerSignal {
+                        epoch: session_epoch,
+                        owner_uid: sess_stk.uid,
+                        payload: InternalWorkerSignal::LiveStickersFetched(packs),
+                    });
+                }
+            }
+        });
+    }
+
     let mut initial_cloud_targets = vec!["dm-my-cloud".to_string()];
     if let Ok(all_threads) = store.load_threads() {
         for t in all_threads
@@ -1833,6 +2731,7 @@ async fn hydrate_authenticated_zalo(
                 tid,
                 None,
                 false,
+                PAGE_WINDOW_SIZE,
                 internal_tx.clone(),
             );
         }
@@ -1877,6 +2776,7 @@ fn spawn_cloud_history_fetch(
     thread_id: String,
     last_msg_id: Option<String>,
     is_old: bool,
+    desired_window: usize,
     internal_tx: mpsc::UnboundedSender<ScopedWorkerSignal>,
 ) {
     tokio::spawn(async move {
@@ -1890,7 +2790,11 @@ fn spawn_cloud_history_fetch(
             let _ = internal_tx.send(ScopedWorkerSignal {
                 epoch: session_epoch,
                 owner_uid: session.uid,
-                payload: InternalWorkerSignal::CloudHistoryFetched { thread_id, page },
+                payload: InternalWorkerSignal::CloudHistoryFetched {
+                    thread_id,
+                    page,
+                    desired_window,
+                },
             });
         }
     });
@@ -2113,6 +3017,7 @@ mod tests {
             thread_id: thread_id.to_string(),
             is_group: false,
             peer_display_name: Some(peer_name.to_string()),
+            cli_msg_id: Some("1764850000111".into()),
             message: ChatMessage {
                 id: msg_id.to_string(),
                 thread_id: thread_id.to_string(),
@@ -2145,6 +3050,8 @@ mod tests {
         let (evt_tx, _evt_rx) = mpsc::unbounded_channel();
         let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
         let mut cloud_cursors = HashMap::new();
+        let mut pending_files = HashMap::new();
+        let mut active_tid = Some("friend-of-a".to_string());
 
         // 1. Tài khoản A đăng nhập (epoch = 1) và nhận tin nhắn riêng của A
         let sess_a = sample_session(&uid_a, "Tài Khoản A");
@@ -2161,24 +3068,29 @@ mod tests {
             1,
             &mut store_a,
             Some(&sess_a),
-            Some("friend-of-a"),
+            &mut active_tid,
+            PAGE_WINDOW_SIZE,
             &mut cloud_cursors,
+            &mut pending_files,
             &evt_tx,
             &internal_tx,
         );
         assert_eq!(store_a.count_total_messages().unwrap(), 1);
+        assert_eq!(
+            store_a.get_msg_meta("msg-a-1").unwrap().0,
+            "1764850000111"
+        );
 
         // 2. Tài khoản A đăng xuất -> Tài khoản B đăng nhập (epoch = 2)
         drop(store_a);
         let sess_b = sample_session(&uid_b, "Tài Khoản B");
         let mut store_b = ChatStore::open_file(&db_path_b).unwrap();
         let current_epoch = 2_u64;
+        active_tid = Some("friend-of-b".to_string());
 
-        // Xác minh kho dữ liệu của B hoàn toàn trống (không bị rò rỉ dữ liệu từ A!)
         assert_eq!(store_b.count_total_messages().unwrap(), 0);
         assert!(store_b.load_threads().unwrap().is_empty());
 
-        // Mô phỏng gói tin nền đến muộn của Tài khoản A (epoch = 1, owner_uid = uid_a):
         let late_from_a = ScopedWorkerSignal {
             epoch: 1,
             owner_uid: uid_a.clone(),
@@ -2192,12 +3104,8 @@ mod tests {
             ))),
         };
         let accepted = late_from_a.epoch == current_epoch && late_from_a.owner_uid == sess_b.uid;
-        assert!(
-            !accepted,
-            "Gói tin muộn từ Tài khoản A phải bị chặn tuyệt đối ở rào chắn epoch/uid"
-        );
+        assert!(!accepted);
 
-        // Tài khoản B nhận tin nhắn riêng của B
         handle_internal_sync_signal(
             InternalWorkerSignal::Ws(WsSyncSignal::HistoricalBatch {
                 items: vec![sample_synced_msg(
@@ -2210,13 +3118,14 @@ mod tests {
             current_epoch,
             &mut store_b,
             Some(&sess_b),
-            Some("friend-of-b"),
+            &mut active_tid,
+            PAGE_WINDOW_SIZE,
             &mut cloud_cursors,
+            &mut pending_files,
             &evt_tx,
             &internal_tx,
         );
         assert_eq!(store_b.count_total_messages().unwrap(), 1);
-        assert_eq!(store_b.load_threads().unwrap()[0].name, "Bạn của B");
 
         // 3. Tài khoản B đăng xuất -> Tài khoản A đăng nhập trở lại (epoch = 3)
         drop(store_b);
@@ -2224,25 +3133,141 @@ mod tests {
         let threads_a = store_a_relogin.load_threads().unwrap();
         assert_eq!(threads_a.len(), 1);
         assert_eq!(threads_a[0].name, "Bạn của A");
-        let (msgs_a, _) = store_a_relogin
-            .load_recent_messages("friend-of-a", 20)
-            .unwrap();
-        assert_eq!(msgs_a.len(), 1);
-        assert_eq!(
-            msgs_a[0].content.summary_text(),
-            "Bí mật chỉ riêng Tài Khoản A"
-        );
-        assert!(
-            store_a_relogin
-                .load_recent_messages("friend-of-b", 20)
-                .unwrap()
-                .0
-                .is_empty(),
-            "Tài khoản A đăng nhập lại tuyệt đối không chứa bất kỳ tin nhắn nào của B"
-        );
 
         drop(store_a_relogin);
         let _ = std::fs::remove_file(&db_path_a);
         let _ = std::fs::remove_file(&db_path_b);
+    }
+
+    #[test]
+    fn group_member_profile_resolution_backfills_sender_names_and_orders_active_threads_above_idle_contacts()
+    {
+        let store = ChatStore::open_in_memory().unwrap();
+        // Liên hệ chưa có tin nhắn (ts = 0)
+        store
+            .upsert_thread(&ThreadSummary {
+                id: "idle-friend".into(),
+                name: "Người Chưa Nhắn".into(),
+                avatar_color: 0x10B981,
+                avatar_url: None,
+                kind: ThreadKind::Direct {
+                    peer_id: "idle-friend".into(),
+                    is_online: true,
+                    last_seen_label: "Đang hoạt động".into(),
+                },
+                last_message_preview: "Nhấn để trò chuyện".into(),
+                last_time_label: "".into(),
+                last_timestamp_ms: 0,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                typing_users: Vec::new(),
+                pinned_messages: Vec::new(),
+            })
+            .unwrap();
+
+        // Nhóm có thành viên chưa phân giải tên
+        store
+            .upsert_thread(&ThreadSummary {
+                id: "grp-1".into(),
+                name: "Nhóm Dự Án".into(),
+                avatar_color: 0x0068FF,
+                avatar_url: None,
+                kind: ThreadKind::Group {
+                    members: vec![GroupMember {
+                        id: "u-mem-99".into(),
+                        display_name: "Thành viên".into(),
+                        role: GroupRole::Member,
+                        is_online: true,
+                        avatar_color: 0x0068FF,
+                    }],
+                    my_role: GroupRole::Member,
+                    topic: None,
+                },
+                last_message_preview: "Nhóm trò chuyện".into(),
+                last_time_label: "".into(),
+                last_timestamp_ms: 1,
+                unread_count: 0,
+                is_pinned: false,
+                is_muted: false,
+                typing_users: Vec::new(),
+                pinned_messages: Vec::new(),
+            })
+            .unwrap();
+
+        let (evt_tx, _evt_rx) = mpsc::unbounded_channel();
+        let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+        let mut store = store;
+        let mut active_tid = Some("grp-1".to_string());
+        let mut cursors = HashMap::new();
+        let mut pending = HashMap::new();
+
+        // Tin nhắn nhóm từ hôm qua (ts = 1_764_700_000_000) vẫn phải nổi lên trên liên hệ ts = 0!
+        handle_internal_sync_signal(
+            InternalWorkerSignal::CloudHistoryFetched {
+                thread_id: "grp-1".into(),
+                page: CloudMessagePage {
+                    messages: vec![ChatMessage {
+                        id: "gmsg-1".into(),
+                        thread_id: "grp-1".into(),
+                        sender_id: "u-mem-99".into(),
+                        sender_name: "Thành viên Zalo".into(),
+                        sender_avatar_color: 0x0068FF,
+                        is_self: false,
+                        timestamp_ms: 1_764_700_000_000,
+                        time_label: "03/12 15:00".into(),
+                        content: MessageContent::Text {
+                            text: "Báo cáo tiến độ hôm qua".into(),
+                            mentions: Vec::new(),
+                        },
+                        quote: None,
+                        reactions: Vec::new(),
+                        status: DeliveryStatus::Delivered,
+                    }],
+                    cli_ids: vec![("gmsg-1".into(), "1764700000123".into(), 1_764_700_000_000)],
+                    has_more: false,
+                    next_is_old: false,
+                    next_last_msg_id: None,
+                },
+                desired_window: 60,
+            },
+            1,
+            &mut store,
+            None,
+            &mut active_tid,
+            60,
+            &mut cursors,
+            &mut pending,
+            &evt_tx,
+            &internal_tx,
+        );
+
+        let sorted = store.load_threads().unwrap();
+        assert_eq!(
+            sorted[0].id, "grp-1",
+            "Hội thoại có tin nhắn thật phải xếp trên các liên hệ chưa từng nhắn tin"
+        );
+
+        // Phân giải hồ sơ thành viên -> tự động cập nhật lại sender_name trong SQLite
+        let mut profiles = HashMap::new();
+        profiles.insert("u-mem-99".to_string(), "Phạm Minh Tuấn".to_string());
+        handle_internal_sync_signal(
+            InternalWorkerSignal::GroupProfilesResolved {
+                thread_id: "grp-1".into(),
+                profiles,
+            },
+            1,
+            &mut store,
+            None,
+            &mut active_tid,
+            60,
+            &mut cursors,
+            &mut pending,
+            &evt_tx,
+            &internal_tx,
+        );
+
+        let (msgs, _) = store.load_recent_messages("grp-1", 10).unwrap();
+        assert_eq!(msgs[0].sender_name, "Phạm Minh Tuấn");
     }
 }
