@@ -62,6 +62,7 @@ pub struct DepLaoApp {
     pub auth_state: AuthState,
     pub auth_tab: AuthTab,
     pub cached_qr_widget_data: Option<qr_code::Data>,
+    pub cached_qr_image_handle: Option<image::Handle>,
     pub current_user: Option<UserProfile>,
 
     // Form đăng nhập bằng Phiên / Cookie
@@ -228,6 +229,7 @@ impl DepLaoApp {
             },
             auth_tab: AuthTab::QrCode,
             cached_qr_widget_data: qr_code::Data::new(initial_qr).ok(),
+            cached_qr_image_handle: None,
             current_user: None,
 
             manual_cookie_input: String::new(),
@@ -294,8 +296,14 @@ impl DepLaoApp {
         app
     }
 
+    /// Khởi động ứng dụng thực tế: mặc định kết nối thẳng tới máy chủ Zalo (`ZaloWebLive`) để sinh mã QR thật!
     pub fn boot() -> (Self, Task<Message>) {
-        (Self::new(), Task::none())
+        let mut app = Self::new();
+        app.backend_mode = BackendMode::ZaloWebLive;
+        app.auth_state = AuthState::LoadingQr;
+        app.cached_qr_widget_data = None;
+        app.cached_qr_image_handle = None;
+        (app, Task::none())
     }
 
     pub fn title(&self) -> String {
@@ -401,7 +409,11 @@ impl DepLaoApp {
             Message::SwitchBackendMode(mode) => {
                 self.backend_mode = mode;
                 self.show_settings_modal = false;
-                self.send_cmd(BackendCommand::SwitchMode(mode));
+                if self.backend_handle.is_none() && mode == BackendMode::MockDemo {
+                    *self = Self::new_authenticated_demo();
+                } else {
+                    self.send_cmd(BackendCommand::SwitchMode(mode));
+                }
             }
 
             Message::RefreshQrCode => {
@@ -1191,8 +1203,20 @@ impl DepLaoApp {
                 self.connection_status = status;
             }
             BackendEvent::AuthStateChanged(state) => {
-                if let AuthState::QrReady { ref qr_payload, .. } = state {
-                    self.cached_qr_widget_data = qr_code::Data::new(qr_payload).ok();
+                if let AuthState::QrReady {
+                    ref qr_payload,
+                    ref qr_image_png,
+                    ..
+                } = state
+                {
+                    self.cached_qr_image_handle = qr_image_png
+                        .as_ref()
+                        .map(|bytes| image::Handle::from_bytes(bytes.clone()));
+                    self.cached_qr_widget_data = if qr_payload.is_empty() {
+                        None
+                    } else {
+                        qr_code::Data::new(qr_payload).ok()
+                    };
                 }
                 if let AuthState::Authenticated(ref profile) = state {
                     self.current_user = Some(profile.clone());
@@ -1219,9 +1243,14 @@ impl DepLaoApp {
                 has_older,
                 ..
             } => {
-                self.active_thread_id = Some(thread_id);
-                self.messages = messages.into_iter().collect();
-                self.has_older_messages = has_older;
+                if self.active_thread_id.is_none()
+                    || self.active_thread_id.as_deref() == Some(thread_id.as_str())
+                    || thread_id.starts_with("grp-custom-")
+                {
+                    self.active_thread_id = Some(thread_id);
+                    self.messages = messages.into_iter().collect();
+                    self.has_older_messages = has_older;
+                }
             }
             BackendEvent::ThreadsUpdated { threads } => {
                 self.threads = threads;
@@ -1232,6 +1261,14 @@ impl DepLaoApp {
                 ..
             } => {
                 let message = *message;
+                if let deplao_core::MessageContent::Photos { ref photos, .. } = message.content {
+                    let mut cache = self.photo_handle_cache.borrow_mut();
+                    for p in photos {
+                        if !p.png_bytes.is_empty() {
+                            cache.insert(p.id.clone(), image::Handle::from_bytes(p.png_bytes.clone()));
+                        }
+                    }
+                }
                 if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                     if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
                         *existing = message;
@@ -1242,7 +1279,9 @@ impl DepLaoApp {
                         }
                         self.messages.push_back(message);
                     }
-                } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                } else if !message.is_self
+                    && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+                {
                     t.unread_count = t.unread_count.saturating_add(1);
                 }
             }

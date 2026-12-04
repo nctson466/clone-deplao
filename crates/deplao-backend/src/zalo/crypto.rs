@@ -15,7 +15,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const DEFAULT_API_TYPE: u32 = 30;
-pub const DEFAULT_API_VERSION: u32 = 695;
+pub const DEFAULT_API_VERSION: u32 = 699;
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 const ZCID_FIXED_KEY: &[u8; 32] = b"3FC4F0D2AB50057BCE0D90D9187A22B1";

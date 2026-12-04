@@ -809,6 +809,25 @@ fn view_photo_thumbnail<'a>(
     app: &'a DepLaoApp,
     photo: &'a PhotoAttachment,
 ) -> Element<'a, Message> {
+    if photo.png_bytes.is_empty() {
+        return container(
+            column![
+                icon(UiIcon::Image, 22.0, colors::TEXT_SECONDARY),
+                text(truncate_chars(&photo.title, 26))
+                    .size(11.5)
+                    .color(colors::TEXT_SECONDARY),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
+        )
+        .width(216)
+        .height(136)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(theme::file_card_inner_container(false))
+        .into();
+    }
+
     let handle = app.resolve_photo_handle(photo);
     button(
         image(handle)

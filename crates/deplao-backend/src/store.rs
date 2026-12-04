@@ -117,6 +117,39 @@ impl ChatStore {
         Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
+    pub fn delete_message(&self, msg_id: &str) -> Result<(), rusqlite::Error> {
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![msg_id])?;
+        Ok(())
+    }
+
+    /// Tìm và xóa tin nhắn tạm (`local-msg-*` / `stk-*`) vừa gửi trong vòng 15 giây có cùng nội dung
+    /// để tránh nhân đôi khi WebSocket Zalo dội ngược (echo) tin nhắn thật có `msgId` chuẩn từ máy chủ.
+    pub fn remove_matching_optimistic_message(
+        &self,
+        thread_id: &str,
+        real_msg: &ChatMessage,
+    ) -> Option<String> {
+        if !real_msg.is_self {
+            return None;
+        }
+        let (recent, _) = self.load_recent_messages(thread_id, 15).ok()?;
+        let target_summary = real_msg.content.summary_text();
+        for candidate in recent.into_iter().rev() {
+            let is_temp = candidate.id.starts_with("local-msg-") || candidate.id.starts_with("stk-");
+            let close_in_time = (real_msg.timestamp_ms - candidate.timestamp_ms).abs() <= 20_000;
+            if is_temp
+                && candidate.is_self
+                && close_in_time
+                && candidate.content.summary_text() == target_summary
+            {
+                let _ = self.delete_message(&candidate.id);
+                return Some(candidate.id);
+            }
+        }
+        None
+    }
+
     /// Tải `limit` tin nhắn mới nhất của một hội thoại theo thứ tự thời gian tăng dần,
     /// kèm cờ `has_older` báo hiệu còn tin nhắn cũ hơn trong SQLite hay không.
     pub fn load_recent_messages(

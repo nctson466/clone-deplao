@@ -149,28 +149,39 @@ fn view_qr_tab_body(app: &DepLaoApp) -> Element<'_, Message> {
             remaining_secs,
             ..
         } => {
-            let qr_visual: Element<'_, Message> = if let Some(png_bytes) = qr_image_png {
-                let handle = image::Handle::from_bytes(png_bytes.clone());
-                container(
-                    image(handle)
-                        .width(212)
-                        .height(212)
-                        .content_fit(ContentFit::Contain),
-                )
-                .padding(14)
-                .style(theme::qr_white_frame)
-                .into()
-            } else if let Some(qr_data) = &app.cached_qr_widget_data {
-                container(qr_code(qr_data).total_size(212))
-                    .padding(14)
+            let qr_visual: Element<'_, Message> =
+                if let Some(ref handle) = app.cached_qr_image_handle {
+                    container(
+                        image(handle.clone())
+                            .width(216)
+                            .height(216)
+                            .content_fit(ContentFit::Contain),
+                    )
+                    .padding(12)
                     .style(theme::qr_white_frame)
                     .into()
-            } else {
-                container(text("Mã QR sẵn sàng").size(14))
-                    .padding(44)
+                } else if let Some(png_bytes) = qr_image_png {
+                    let handle = image::Handle::from_bytes(png_bytes.clone());
+                    container(
+                        image(handle)
+                            .width(216)
+                            .height(216)
+                            .content_fit(ContentFit::Contain),
+                    )
+                    .padding(12)
                     .style(theme::qr_white_frame)
                     .into()
-            };
+                } else if let Some(qr_data) = &app.cached_qr_widget_data {
+                    container(qr_code(qr_data).total_size(216))
+                        .padding(12)
+                        .style(theme::qr_white_frame)
+                        .into()
+                } else {
+                    container(text("Mã QR sẵn sàng").size(14))
+                        .padding(44)
+                        .style(theme::qr_white_frame)
+                        .into()
+                };
 
             let mut actions = row![
                 button(
@@ -214,8 +225,9 @@ fn view_qr_tab_body(app: &DepLaoApp) -> Element<'_, Message> {
         }
 
         AuthState::QrScanned { scanner_name, .. } => {
+            let initials = scanner_initials(scanner_name);
             let mut col = column![
-                container(text("NS").size(20).color(Color::WHITE))
+                container(text(initials).size(20).color(Color::WHITE))
                     .width(64)
                     .height(64)
                     .align_x(Alignment::Center)
@@ -356,4 +368,25 @@ fn view_session_token_body(app: &DepLaoApp) -> Element<'_, Message> {
     .spacing(12)
     .width(Fill)
     .into()
+}
+
+fn scanner_initials(name: &str) -> String {
+    let parts: Vec<char> = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    if parts.len() >= 2 {
+        format!(
+            "{}{}",
+            parts[0].to_uppercase(),
+            parts[parts.len() - 1].to_uppercase()
+        )
+    } else {
+        name.chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase()
+    }
 }

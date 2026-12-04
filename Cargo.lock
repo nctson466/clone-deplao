@@ -779,7 +779,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "deplao-backend"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -808,14 +808,14 @@ dependencies = [
 
 [[package]]
 name = "deplao-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "deplao-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "deplao-backend",

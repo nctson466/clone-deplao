@@ -4,6 +4,16 @@ use std::path::PathBuf;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::zalo::crypto::{DEFAULT_API_TYPE, DEFAULT_API_VERSION};
+
+fn default_api_type() -> u32 {
+    DEFAULT_API_TYPE
+}
+
+fn default_api_version() -> u32 {
+    DEFAULT_API_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedZaloSession {
     pub uid: String,
@@ -16,6 +26,10 @@ pub struct PersistedZaloSession {
     pub ws_urls: Vec<String>,
     pub service_map: HashMap<String, Vec<String>>,
     pub ping_interval_ms: u64,
+    #[serde(default = "default_api_type")]
+    pub api_type: u32,
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
 }
 
 impl PersistedZaloSession {
@@ -36,7 +50,7 @@ pub fn app_data_dir() -> PathBuf {
 }
 
 pub fn sqlite_db_path() -> PathBuf {
-    app_data_dir().join("chat_cache_v1.db")
+    app_data_dir().join("zalo_live_v2.db")
 }
 
 pub fn session_file_path() -> PathBuf {
