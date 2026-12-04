@@ -9,38 +9,33 @@ use iced::{Background, Border, Color, Theme, color};
 pub mod colors {
     use iced::{Color, color};
 
-    /// Nền chính khung hội thoại
-    pub const BG_CHAT: Color = color!(0x0F1115);
-    /// Nền cột danh sách hội thoại bên trái
-    pub const BG_SIDEBAR: Color = color!(0x16191F);
-    /// Nền thanh Header / Card nổi
-    pub const BG_SURFACE: Color = color!(0x1C2028);
-    /// Nền mục hội thoại đang chọn
-    pub const BG_SELECTED: Color = color!(0x252B37);
-    /// Nền mục hội thoại khi rê chuột
-    pub const BG_HOVER: Color = color!(0x1F242E);
-    /// Nền ô tìm kiếm và ô nhập tin nhắn
-    pub const BG_INPUT: Color = color!(0x13161C);
+    pub const BG_CHAT: Color = color!(0x0E1015);
+    pub const BG_SIDEBAR: Color = color!(0x151820);
+    pub const BG_DRAWER: Color = color!(0x14171F);
+    pub const BG_SURFACE: Color = color!(0x1B1F29);
+    pub const BG_ELEVATED: Color = color!(0x222735);
+    pub const BG_SELECTED: Color = color!(0x242C3D);
+    pub const BG_HOVER: Color = color!(0x1D222E);
+    pub const BG_INPUT: Color = color!(0x11141B);
+    pub const BG_BACKDROP: Color = Color::from_rgba(0.03, 0.04, 0.07, 0.88);
 
-    /// Bong bóng tin nhắn gửi đi (xanh Zalo trầm dịu mắt trên nền tối)
     pub const BUBBLE_SELF: Color = color!(0x1B4FD8);
-    /// Bong bóng tin nhắn nhận được
-    pub const BUBBLE_PEER: Color = color!(0x222731);
+    pub const BUBBLE_PEER: Color = color!(0x1E232E);
+    pub const QUOTE_BG_SELF: Color = color!(0x153EAD);
+    pub const QUOTE_BG_PEER: Color = color!(0x161A23);
 
-    /// Đường viền mảnh phân tách bố cục
-    pub const BORDER_SUBTLE: Color = color!(0x282E3A);
-    /// Đường viền khi focus ô nhập liệu
+    pub const BORDER_SUBTLE: Color = color!(0x262C3A);
     pub const ACCENT_ZALO: Color = color!(0x2563EB);
     pub const ACCENT_HOVER: Color = color!(0x3B82F6);
+    pub const ACCENT_SOFT: Color = color!(0x1E3A8A);
 
-    /// Màu chữ chính và phụ
     pub const TEXT_PRIMARY: Color = color!(0xE6EAF2);
     pub const TEXT_SECONDARY: Color = color!(0x94A0B8);
     pub const TEXT_MUTED: Color = color!(0x647087);
 
-    /// Màu trạng thái
     pub const SUCCESS: Color = color!(0x22C55E);
     pub const WARNING: Color = color!(0xF59E0B);
+    pub const WARNING_BG: Color = color!(0x3B2A10);
     pub const DANGER: Color = color!(0xEF4444);
 }
 
@@ -58,14 +53,60 @@ static DEPLAO_DARK_THEME: LazyLock<Theme> = LazyLock::new(|| {
     )
 });
 
-/// Lấy `Theme` Dark Mode dùng chung (chỉ nhân bản con trỏ `Arc` O(1), không cấp phát lại).
 pub fn deplao_dark_theme() -> Theme {
     DEPLAO_DARK_THEME.clone()
+}
+
+pub fn color_from_u24(rgb: u32) -> Color {
+    let r = ((rgb >> 16) & 0xFF) as u8;
+    let g = ((rgb >> 8) & 0xFF) as u8;
+    let b = (rgb & 0xFF) as u8;
+    Color::from_rgb8(r, g, b)
+}
+
+pub fn avatar_circle(rgb: u32, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    let bg = color_from_u24(rgb);
+    move |_theme| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
+        },
+        text_color: Some(color!(0xFFFFFF)),
+        ..container::Style::default()
+    }
+}
+
+pub fn qr_white_frame(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color!(0xFFFFFF))),
+        border: Border {
+            color: colors::BORDER_SUBTLE,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        text_color: Some(color!(0x111827)),
+        ..container::Style::default()
+    }
 }
 
 pub fn sidebar_container(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(colors::BG_SIDEBAR)),
+        border: Border {
+            color: colors::BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn drawer_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::BG_DRAWER)),
         border: Border {
             color: colors::BORDER_SUBTLE,
             width: 1.0,
@@ -97,15 +138,75 @@ pub fn header_bar_container(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn pinned_banner_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::BG_ELEVATED)),
+        border: Border {
+            color: colors::BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn warning_banner_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::WARNING_BG)),
+        border: Border {
+            color: colors::WARNING,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        text_color: Some(color!(0xFEF3C7)),
+        ..container::Style::default()
+    }
+}
+
 pub fn card_container(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(colors::BG_SURFACE)),
         border: Border {
             color: colors::BORDER_SUBTLE,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 10.0.into(),
         },
         text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn elevated_card_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::BG_ELEVATED)),
+        border: Border {
+            color: colors::BORDER_SUBTLE,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn backdrop_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::BG_BACKDROP)),
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn system_pill_container(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(colors::BG_SURFACE)),
+        border: Border {
+            color: colors::BORDER_SUBTLE,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        text_color: Some(colors::TEXT_SECONDARY),
         ..container::Style::default()
     }
 }
@@ -136,20 +237,92 @@ pub fn bubble_peer_container(_theme: &Theme) -> container::Style {
     }
 }
 
-pub fn reaction_pill_button(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered | button::Status::Pressed => colors::BG_SELECTED,
-        _ => colors::BG_INPUT,
-    };
-    button::Style {
-        background: Some(Background::Color(bg)),
-        text_color: colors::TEXT_PRIMARY,
+pub fn quote_container(is_self: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: Some(Background::Color(if is_self {
+            colors::QUOTE_BG_SELF
+        } else {
+            colors::QUOTE_BG_PEER
+        })),
         border: Border {
-            color: colors::BORDER_SUBTLE,
+            color: colors::ACCENT_HOVER,
             width: 1.0,
+            radius: 8.0.into(),
+        },
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn sticker_card_container(accent_u24: u32) -> impl Fn(&Theme) -> container::Style {
+    let border_col = color_from_u24(accent_u24);
+    move |_theme| container::Style {
+        background: Some(Background::Color(colors::BG_SURFACE)),
+        border: Border {
+            color: border_col,
+            width: 1.5,
             radius: 14.0.into(),
         },
-        ..button::Style::default()
+        text_color: Some(colors::TEXT_PRIMARY),
+        ..container::Style::default()
+    }
+}
+
+pub fn reaction_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if active {
+            colors::ACCENT_SOFT
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => colors::BG_SELECTED,
+                _ => colors::BG_INPUT,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: colors::TEXT_PRIMARY,
+            border: Border {
+                color: if active {
+                    colors::ACCENT_HOVER
+                } else {
+                    colors::BORDER_SUBTLE
+                },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn tab_pill_button(is_active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let bg = if is_active {
+            colors::ACCENT_ZALO
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => colors::BG_HOVER,
+                _ => colors::BG_INPUT,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if is_active {
+                color!(0xFFFFFF)
+            } else {
+                colors::TEXT_SECONDARY
+            },
+            border: Border {
+                color: if is_active {
+                    colors::ACCENT_HOVER
+                } else {
+                    colors::BORDER_SUBTLE
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
     }
 }
 
@@ -198,6 +371,23 @@ pub fn primary_button(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+pub fn danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => color!(0xDC2626),
+        _ => color!(0x7F1D1D),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: color!(0xFEE2E2),
+        border: Border {
+            color: colors::DANGER,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 pub fn subtle_button(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered | button::Status::Pressed => colors::BG_SELECTED,
@@ -210,6 +400,23 @@ pub fn subtle_button(_theme: &Theme, status: button::Status) -> button::Style {
             color: colors::BORDER_SUBTLE,
             width: 1.0,
             radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn ghost_action_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => colors::BG_HOVER,
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: colors::TEXT_MUTED,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 5.0.into(),
         },
         ..button::Style::default()
     }

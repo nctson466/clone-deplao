@@ -13,7 +13,7 @@ name = "deplao"
 path = "src/main.rs"
 
 [features]
-# Mặc định dùng software renderer tiny-skia để giữ RAM siêu nhẹ (~12-20 MB trên Windows)
+# Mặc định dùng software renderer tiny-skia để giữ RAM siêu nhẹ (~10-25 MB trên Windows)
 default = []
 # Tùy chọn bật GPU DirectX 12 / Vulkan qua wgpu nếu dùng màn hình 4K tần số quét cao:
 # cargo run --release --features gpu
@@ -25,6 +25,8 @@ deplao-backend.workspace = true
 iced.workspace = true
 image.workspace = true
 tokio.workspace = true
+arboard.workspace = true
+rfd.workspace = true
 memory-stats.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
