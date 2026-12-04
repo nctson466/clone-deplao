@@ -1,0 +1,11 @@
+[package]
+name = "deplao-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deplao-core.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true

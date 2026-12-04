@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deplao-core",
+    "crates/deplao-backend",
+    "crates/deplao-gui",
+]
+default-members = ["crates/deplao-gui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+deplao-core = { path = "crates/deplao-core" }
+deplao-backend = { path = "crates/deplao-backend" }
+
+iced = { version = "0.14.0", default-features = false, features = [
+    "tiny-skia",
+    "crisp",
+    "web-colors",
+    "tokio",
+    "advanced-shaping",
+    "qr_code",
+    "image-without-codecs",
+    "svg",
+    "x11",
+    "wayland",
+] }
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+] }
+iced_test = "0.14.0"
+tokio = { version = "1", default-features = false, features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+] }
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
+memory-stats = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Tối ưu hóa bản Release siêu nhẹ và gọn cho Windows 10/11
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

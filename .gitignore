@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local environment & session secrets
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+session*.json
+session*.bin
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
