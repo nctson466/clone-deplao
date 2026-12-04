@@ -1,8 +1,9 @@
-name: Build & Windows Release
+name: Build & Publish Release
 
 on:
   push:
     branches: ["main"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -10,8 +11,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test-linux:
-    name: Check & Headless UI Tests (Ubuntu)
+  build-linux:
+    name: Check, Test & Build Linux (x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +26,20 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run Unit & Headless UI Tests
         run: cargo test --workspace
+      - name: Build Linux Release Binary
+        run: cargo build --release --bin deplao
+      - name: Package Linux Release Archive
+        run: |
+          mkdir -p pkg-linux dist-linux
+          cp target/release/deplao pkg-linux/deplao
+          chmod +x pkg-linux/deplao
+          cp README.md pkg-linux/README.md
+          tar -C pkg-linux -czf dist-linux/deplao-linux-x86_64.tar.gz deplao README.md
+      - name: Upload Linux Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deplao-linux-x86_64
+          path: dist-linux/deplao-linux-x86_64.tar.gz
 
   build-windows:
     name: Build Standalone Windows 10/11 (.exe)
@@ -33,10 +48,72 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build Release Binary (tiny-skia Ultra-Low RAM)
+      - name: Build Windows Release Binary
         run: cargo build --release --bin deplao
-      - name: Upload Windows Executable Artifact
+      - name: Package Windows Executable & ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win, pkg-win | Out-Null
+          Copy-Item target/release/deplao.exe dist-win/deplao-windows-x86_64.exe
+          Copy-Item target/release/deplao.exe pkg-win/deplao.exe
+          Copy-Item README.md pkg-win/README.md
+          Compress-Archive -Path pkg-win/* -DestinationPath dist-win/deplao-windows-x86_64.zip -Force
+      - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: deplao-windows-x86_64
-          path: target/release/deplao.exe
+          path: dist-win/*
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download All Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 Checksums
+        run: |
+          cd release-assets
+          sha256sum deplao-windows-x86_64.exe deplao-windows-x86_64.zip deplao-linux-x86_64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish Release via GitHub CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat << 'EOF' > release_notes.md
+          ## Zalo PC Desktop Clone — Bản Phát Hành Chính Thức (${{ github.ref_name }})
+
+          Ứng dụng **Zalo Desktop cá nhân** viết thuần bằng **Rust (`iced 0.14` + `tokio` + `rusqlite`)**, thiết kế theo bố cục **4 vùng chuẩn Zalo PC (Dark Mode)** gọn gàng, trực quan và siêu nhẹ.
+
+          ### Tính năng chính
+          - **Bố cục 4 vùng chuẩn Zalo PC**:
+            - **Thanh điều hướng trái (`64px`)**: Ảnh đại diện trực tuyến, *Tin nhắn* (kèm huy hiệu số tin chưa đọc), *Danh bạ*, *Cloud của tôi*, *Đánh dấu ghim* và *Cài đặt*.
+            - **Danh sách hội thoại (`340px`)**: Tìm kiếm tiếng Việt có dấu / không dấu tức thì (`Ctrl + K`), lọc gạch chân *Tất cả* | *Chưa đọc* + *Phân loại: Nhóm*.
+            - **Không gian trò chuyện chính**: Gom cụm bong bóng theo người gửi liên tiếp, khối trả lời trích dẫn (*Reply*) thanh dọc xanh, gợi ý nhắc tên `@mention` / `@All`, ghim tin nhắn, thả **6 biểu tượng cảm xúc nổi** (`❤️ 👍 😆 😮 😢 😡`), nhãn dán *Sticker*, gửi tệp & ảnh, xem ảnh phóng to *Lightbox*, dán ảnh chụp màn hình từ Clipboard, và khung soạn thảo 2 tầng tự chuyển đổi nút **Thích nhanh (`👍`)** / **`GỬI`**.
+            - **Cột Thông tin hội thoại (`320px`, `Ctrl + I`)**: 4 nút tròn thao tác nhanh, quản lý phân quyền *Trưởng nhóm / Phó nhóm*, lưới *Ảnh / Video*, *File* và *Bảng ghim*.
+          - **Đăng nhập Mã QR & Bảo vệ tài khoản**: Hỗ trợ quét mã QR trực tiếp với máy chủ Zalo hoặc dùng thử ngay ở chế độ *Dữ liệu mẫu*, tự động tạm ngắt an toàn khi phát hiện mở trùng phiên trên trình duyệt khác.
+          - **Tương thích tự nhiên trên Windows 10 / 11**: Chạy trực tiếp một tệp `.exe` độc lập duy nhất, tương thích sẵn với font hệ thống `Segoe UI` và bộ gõ **UniKey / EVKey**.
+
+          ### Tải về & Sử dụng
+          | Nền tảng | Tệp tải về | Ghi chú |
+          | :--- | :--- | :--- |
+          | **Windows 10 / 11 (64-bit)** | `deplao-windows-x86_64.exe` hoặc `deplao-windows-x86_64.zip` | Tải về mở chạy trực tiếp (không hiện cửa sổ `cmd.exe`) |
+          | **Linux x86_64** | `deplao-linux-x86_64.tar.gz` | Giải nén `tar -xzf` và chạy `./deplao` |
+          | **Kiểm tra toàn vẹn** | `SHA256SUMS.txt` | Mã băm SHA-256 của toàn bộ tệp phát hành |
+          EOF
+          sed -i 's/^          //' release_notes.md
+
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME} — Zalo PC Desktop (Dark Mode)" \
+            --notes-file release_notes.md \
+            release-assets/deplao-windows-x86_64.exe \
+            release-assets/deplao-windows-x86_64.zip \
+            release-assets/deplao-linux-x86_64.tar.gz \
+            release-assets/SHA256SUMS.txt
