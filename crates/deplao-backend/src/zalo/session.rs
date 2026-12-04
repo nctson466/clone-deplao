@@ -53,6 +53,23 @@ pub fn sqlite_db_path() -> PathBuf {
     app_data_dir().join("zalo_live_v2.db")
 }
 
+/// Mỗi tài khoản Zalo (`uid`) sử dụng một tệp SQLite độc lập (`zalo_live_<uid>.db`)
+/// để tuyệt đối không bao giờ trộn lẫn hội thoại/tin nhắn khi đăng xuất đổi tài khoản,
+/// đồng thời khôi phục tức thì lịch sử đã lưu khi tài khoản cũ đăng nhập trở lại.
+pub fn sqlite_db_path_for_uid(uid: &str) -> PathBuf {
+    let clean: String = uid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(48)
+        .collect();
+    let suffix = if clean.is_empty() {
+        "default"
+    } else {
+        clean.as_str()
+    };
+    app_data_dir().join(format!("zalo_live_{suffix}.db"))
+}
+
 pub fn session_file_path() -> PathBuf {
     app_data_dir().join("zalo_session.json")
 }

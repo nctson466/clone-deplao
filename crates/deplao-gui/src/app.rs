@@ -407,16 +407,24 @@ impl DepLaoApp {
             }
 
             Message::SwitchBackendMode(mode) => {
+                self.reset_workspace_for_account_transition();
                 self.backend_mode = mode;
-                self.show_settings_modal = false;
                 if self.backend_handle.is_none() && mode == BackendMode::MockDemo {
                     *self = Self::new_authenticated_demo();
                 } else {
+                    if mode == BackendMode::ZaloWebLive {
+                        self.auth_state = AuthState::LoadingQr;
+                    }
                     self.send_cmd(BackendCommand::SwitchMode(mode));
                 }
             }
 
             Message::RefreshQrCode => {
+                self.cached_qr_image_handle = None;
+                self.cached_qr_widget_data = None;
+                if self.backend_handle.is_some() {
+                    self.auth_state = AuthState::LoadingQr;
+                }
                 self.send_cmd(BackendCommand::StartQrLogin);
             }
 
@@ -440,28 +448,35 @@ impl DepLaoApp {
                 if !self.manual_cookie_input.trim().is_empty()
                     && !self.manual_imei_input.trim().is_empty()
                 {
-                    let enk = if self.manual_enk_input.trim().is_empty() {
+                    let cookie_header = self.manual_cookie_input.trim().to_string();
+                    let imei = self.manual_imei_input.trim().to_string();
+                    let secret_key_b64 = if self.manual_enk_input.trim().is_empty() {
                         None
                     } else {
                         Some(self.manual_enk_input.trim().to_string())
                     };
+                    self.reset_workspace_for_account_transition();
+                    self.backend_mode = BackendMode::ZaloWebLive;
+                    self.auth_state = AuthState::LoadingQr;
                     self.send_cmd(BackendCommand::LoginWithCredentials {
-                        cookie_header: self.manual_cookie_input.trim().to_string(),
-                        imei: self.manual_imei_input.trim().to_string(),
-                        secret_key_b64: enk,
+                        cookie_header,
+                        imei,
+                        secret_key_b64,
                     });
                 }
             }
 
             Message::LogoutRequested => {
-                self.show_settings_modal = false;
-                self.current_user = None;
-                self.threads.clear();
-                self.messages.clear();
-                self.photo_handle_cache.borrow_mut().clear();
-                if self.backend_handle.is_none() {
+                self.reset_workspace_for_account_transition();
+                self.auth_tab = AuthTab::QrCode;
+                if self.backend_handle.is_some() {
+                    self.backend_mode = BackendMode::ZaloWebLive;
+                    self.auth_state = AuthState::LoadingQr;
+                } else {
+                    let initial_qr = "https://zalo.me/qr/zalo-pc-login";
+                    self.cached_qr_widget_data = qr_code::Data::new(initial_qr).ok();
                     self.auth_state = AuthState::QrReady {
-                        qr_payload: "https://zalo.me/qr/zalo-pc-login".into(),
+                        qr_payload: initial_qr.into(),
                         qr_image_png: None,
                         remaining_secs: 100,
                     };
@@ -1231,7 +1246,25 @@ impl DepLaoApp {
                 has_older_messages,
                 ..
             } => {
-                self.current_user = Some(profile);
+                let account_changed = self
+                    .current_user
+                    .as_ref()
+                    .is_none_or(|prev| prev.id != profile.id);
+                if account_changed {
+                    let preserved_mode = self.backend_mode;
+                    let preserved_conn = self.connection_status.clone();
+                    self.reset_workspace_for_account_transition();
+                    self.backend_mode = preserved_mode;
+                    self.connection_status = preserved_conn;
+                    if self.backend_mode == BackendMode::MockDemo {
+                        self.create_group_selected_members = vec![
+                            "Đỗ Minh Quân".to_string(),
+                            "Nguyễn Thị Minh Ánh".to_string(),
+                        ];
+                    }
+                }
+                self.current_user = Some(profile.clone());
+                self.auth_state = AuthState::Authenticated(profile);
                 self.threads = threads;
                 self.active_thread_id = active_thread_id;
                 self.messages = active_messages.into_iter().collect();
@@ -1352,6 +1385,50 @@ impl DepLaoApp {
             self.show_group_drawer = false;
         }
         Task::none()
+    }
+
+    /// Dọn sạch tuyệt đối mọi dữ liệu phiên tạm thời (bản nháp, trích dẫn, tìm kiếm, hộp thoại, ảnh cache, thông báo)
+    /// khi người dùng Đăng xuất hoặc chuyển đổi sang một tài khoản Zalo khác.
+    pub fn reset_workspace_for_account_transition(&mut self) {
+        self.connection_status = ConnectionStatus::Disconnected;
+        self.current_user = None;
+        self.cached_qr_widget_data = None;
+        self.cached_qr_image_handle = None;
+
+        self.manual_cookie_input.clear();
+        self.manual_imei_input.clear();
+        self.manual_enk_input.clear();
+
+        self.primary_nav = PrimaryNav::Messages;
+        self.search_query.clear();
+        self.sidebar_filter = SidebarFilter::All;
+        self.threads.clear();
+        self.active_thread_id = None;
+
+        self.messages.clear();
+        self.has_older_messages = false;
+
+        self.show_in_chat_search = false;
+        self.in_chat_search_query.clear();
+
+        self.composer = text_editor::Content::new();
+        self.pending_mentions.clear();
+        self.active_reply_quote = None;
+        self.active_reaction_picker_msg_id = None;
+        self.show_sticker_picker = false;
+        self.selected_sticker_pack_idx = 0;
+
+        self.show_group_drawer = false;
+        self.drawer_tab = DrawerTab::Members;
+        self.new_member_input.clear();
+        self.show_create_group_modal = false;
+        self.create_group_name_input.clear();
+        self.create_group_selected_members.clear();
+        self.show_settings_modal = false;
+        self.lightbox_photo = None;
+
+        self.banner_notice = None;
+        self.photo_handle_cache.borrow_mut().clear();
     }
 
     fn send_cmd(&self, cmd: BackendCommand) {

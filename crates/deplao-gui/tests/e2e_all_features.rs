@@ -354,3 +354,198 @@ fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
         }
     }
 }
+
+#[test]
+fn multi_account_login_logout_switch_and_relogin_leaves_zero_residue() {
+    let mut app = DepLaoApp::boot().0;
+    assert!(matches!(app.auth_state, AuthState::LoadingQr));
+
+    let profile_a = deplao_core::UserProfile {
+        id: "uid-account-a".into(),
+        display_name: "Nguyễn Tài Khoản A".into(),
+        status_text: "Đang hoạt động".into(),
+        avatar_color: 0x0068FF,
+        avatar_url: None,
+    };
+    let thread_a = deplao_core::ThreadSummary {
+        id: "grp-only-a".into(),
+        name: "Nhóm Riêng Tài Khoản A".into(),
+        avatar_color: 0x0068FF,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Group {
+            members: Vec::new(),
+            my_role: GroupRole::Owner,
+            topic: None,
+        },
+        last_message_preview: "Tài liệu nội bộ của A".into(),
+        last_time_label: "09:30".into(),
+        last_timestamp_ms: 1_764_850_000_000,
+        unread_count: 0,
+        is_pinned: true,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+    let msg_a = deplao_core::ChatMessage {
+        id: "msg-a-secret".into(),
+        thread_id: "grp-only-a".into(),
+        sender_id: "uid-account-a".into(),
+        sender_name: "Bạn".into(),
+        sender_avatar_color: 0x0068FF,
+        is_self: true,
+        timestamp_ms: 1_764_850_000_000,
+        time_label: "09:30".into(),
+        content: deplao_core::MessageContent::Text {
+            text: "Nội dung tuyệt mật chỉ của A".into(),
+            mentions: Vec::new(),
+        },
+        quote: None,
+        reactions: Vec::new(),
+        status: deplao_core::DeliveryStatus::Seen,
+    };
+
+    // 1. Tài khoản A đăng nhập
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::WorkspaceHydrated {
+            profile: profile_a.clone(),
+            threads: vec![thread_a.clone()],
+            active_thread_id: Some("grp-only-a".into()),
+            active_messages: vec![msg_a.clone()],
+            has_older_messages: false,
+            sqlite_total_messages: 1,
+        },
+    )));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Nhóm Riêng Tài Khoản A").is_ok());
+        assert!(ui.find("Nội dung tuyệt mật chỉ của A").is_ok());
+        ui.click(Id::new(COMPOSER_ID))
+            .expect("Focus ô soạn thảo của A");
+        let _ = ui.typewrite("Ban nhap dang go do cua A");
+        for m in ui.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+    let _ = app.update(Message::StartReply(deplao_core::QuotedMessage {
+        msg_id: "msg-a-secret".into(),
+        sender_id: "uid-account-a".into(),
+        sender_name: "Nguyễn Tài Khoản A".into(),
+        snippet: "Trích dẫn riêng của A".into(),
+    }));
+    let _ = app.update(Message::SearchChanged("tu khoa cua A".into()));
+    let _ = app.update(Message::ToggleGroupDrawer);
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::DesktopNotification {
+            title: "Mật báo A".into(),
+            body: "OTP riêng tư của A".into(),
+            thread_id: "grp-only-a".into(),
+        },
+    )));
+    assert!(app.composer.text().contains("Ban nhap dang go do cua A"));
+    assert!(app.active_reply_quote.is_some());
+    assert!(app.banner_notice.is_some());
+
+    // 2. Tài khoản A mở Cài đặt -> bấm "Đăng xuất"
+    let _ = app.update(Message::OpenSettingsModal);
+    {
+        let mut ui = build_simulator(&app);
+        ui.click("Đăng xuất").expect("Bấm nút Đăng xuất");
+        for m in ui.into_messages() {
+            let _ = app.update(m);
+        }
+    }
+    assert!(app.current_user.is_none());
+    assert!(app.threads.is_empty());
+    assert!(app.messages.is_empty());
+    assert!(app.active_thread_id.is_none());
+    assert!(app.composer.text().trim().is_empty());
+    assert!(app.active_reply_quote.is_none());
+    assert!(app.search_query.is_empty());
+    assert!(!app.show_group_drawer);
+    assert!(app.banner_notice.is_none());
+
+    // 3. Tài khoản B đăng nhập trên cùng phiên ứng dụng
+    let profile_b = deplao_core::UserProfile {
+        id: "uid-account-b".into(),
+        display_name: "Trần Tài Khoản B".into(),
+        status_text: "Đang hoạt động".into(),
+        avatar_color: 0x10B981,
+        avatar_url: None,
+    };
+    let thread_b = deplao_core::ThreadSummary {
+        id: "grp-only-b".into(),
+        name: "Nhóm Dự Án Tài Khoản B".into(),
+        avatar_color: 0x10B981,
+        avatar_url: None,
+        kind: deplao_core::ThreadKind::Group {
+            members: Vec::new(),
+            my_role: GroupRole::Member,
+            topic: None,
+        },
+        last_message_preview: "Kế hoạch riêng của B".into(),
+        last_time_label: "10:45".into(),
+        last_timestamp_ms: 1_764_860_000_000,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    };
+    let msg_b = deplao_core::ChatMessage {
+        id: "msg-b-1".into(),
+        thread_id: "grp-only-b".into(),
+        sender_id: "uid-account-b".into(),
+        sender_name: "Bạn".into(),
+        sender_avatar_color: 0x10B981,
+        is_self: true,
+        timestamp_ms: 1_764_860_000_000,
+        time_label: "10:45".into(),
+        content: deplao_core::MessageContent::Text {
+            text: "Xin chào, đây là phiên của B".into(),
+            mentions: Vec::new(),
+        },
+        quote: None,
+        reactions: Vec::new(),
+        status: deplao_core::DeliveryStatus::Seen,
+    };
+
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::WorkspaceHydrated {
+            profile: profile_b,
+            threads: vec![thread_b],
+            active_thread_id: Some("grp-only-b".into()),
+            active_messages: vec![msg_b],
+            has_older_messages: false,
+            sqlite_total_messages: 1,
+        },
+    )));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Nhóm Dự Án Tài Khoản B").is_ok());
+        assert!(ui.find("Xin chào, đây là phiên của B").is_ok());
+        assert!(ui.find("Nhóm Riêng Tài Khoản A").is_err());
+        assert!(ui.find("Nội dung tuyệt mật chỉ của A").is_err());
+        assert!(ui.find("Trích dẫn riêng của A").is_err());
+    }
+
+    // 4. Tài khoản B đăng xuất -> Tài khoản A đăng nhập trở lại!
+    let _ = app.update(Message::LogoutRequested);
+    assert!(app.threads.is_empty());
+
+    let _ = app.update(Message::Backend(WorkerOutput::Event(
+        BackendEvent::WorkspaceHydrated {
+            profile: profile_a,
+            threads: vec![thread_a],
+            active_thread_id: Some("grp-only-a".into()),
+            active_messages: vec![msg_a],
+            has_older_messages: false,
+            sqlite_total_messages: 1,
+        },
+    )));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Nhóm Riêng Tài Khoản A").is_ok());
+        assert!(ui.find("Nội dung tuyệt mật chỉ của A").is_ok());
+        assert!(ui.find("Nhóm Dự Án Tài Khoản B").is_err());
+    }
+}

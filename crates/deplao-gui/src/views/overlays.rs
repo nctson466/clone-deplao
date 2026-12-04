@@ -414,7 +414,9 @@ fn view_shared_media_tab(app: &DepLaoApp) -> Element<'_, Message> {
         match &msg.content {
             MessageContent::Photos { photos, .. } => {
                 for p in photos {
-                    photos_vec.push(p.clone());
+                    if !p.png_bytes.is_empty() {
+                        photos_vec.push(p.clone());
+                    }
                 }
             }
             MessageContent::File(f) => {
@@ -556,27 +558,38 @@ fn view_pins_tab(thread: &ThreadSummary) -> Element<'_, Message> {
     scrollable(column(cards).spacing(8)).height(Fill).into()
 }
 
-/// Hộp thoại Tạo Nhóm chuẩn Zalo PC.
+/// Hộp thoại Tạo Nhóm chuẩn Zalo PC (ưu tiên danh bạ thật của tài khoản đang đăng nhập).
 pub fn view_create_group_modal(app: &DepLaoApp) -> Element<'_, Message> {
-    let candidates = [
-        ("Đỗ Minh Quân", 0x10B981),
-        ("Nguyễn Thị Minh Ánh", 0xEC4899),
-        ("Đặng Quốc Bảo", 0xF59E0B),
-        ("Lê Thuỳ Dương", 0x8B5CF6),
-        ("Phạm Hoàng Khôi", 0x14B8A6),
-    ];
+    let mut dynamic_candidates: Vec<(String, u32)> = app
+        .threads
+        .iter()
+        .filter(|t| !t.kind.is_group() && t.id != "dm-my-cloud")
+        .take(6)
+        .map(|t| (t.name.clone(), t.avatar_color))
+        .collect();
 
-    let member_rows = candidates.into_iter().map(|(person, rgb)| {
+    if dynamic_candidates.is_empty() && app.backend_mode == BackendMode::MockDemo {
+        dynamic_candidates = vec![
+            ("Đỗ Minh Quân".into(), 0x10B981),
+            ("Nguyễn Thị Minh Ánh".into(), 0xEC4899),
+            ("Đặng Quốc Bảo".into(), 0xF59E0B),
+            ("Lê Thuỳ Dương".into(), 0x8B5CF6),
+            ("Phạm Hoàng Khôi".into(), 0x14B8A6),
+        ];
+    }
+
+    let member_rows = dynamic_candidates.into_iter().map(|(person, rgb)| {
         let checked = app
             .create_group_selected_members
             .iter()
-            .any(|s| s == person);
-        let initials = member_initials(person);
+            .any(|s| s == &person);
+        let initials = member_initials(&person);
+        let toggle_name = person.clone();
         container(
             row![
                 checkbox(checked)
                     .size(16)
-                    .on_toggle(move |_| Message::ToggleCreateGroupCandidate(person.to_string())),
+                    .on_toggle(move |_| Message::ToggleCreateGroupCandidate(toggle_name.clone())),
                 container(text(initials).size(11).color(Color::WHITE))
                     .width(32)
                     .height(32)

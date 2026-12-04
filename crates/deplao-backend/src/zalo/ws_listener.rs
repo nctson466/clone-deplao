@@ -131,7 +131,11 @@ pub async fn run_zalo_ws_listener(
         };
 
         match tokio_tungstenite::connect_async(req).await {
-            Ok((ws_stream, _resp)) => {
+            Ok((mut ws_stream, _resp)) => {
+                if *stop_rx.borrow() {
+                    let _ = ws_stream.close(None).await;
+                    break;
+                }
                 attempt = 0;
                 let _ = sync_tx.send(WsSyncSignal::ConnectionChanged(
                     ConnectionStatus::ConnectedZalo,
