@@ -19,8 +19,8 @@ pub fn main() -> iced::Result {
         // Dùng trực tiếp font hệ thống (Segoe UI + Segoe UI Emoji trên Windows 10/11)
         .default_font(Font::DEFAULT)
         .window(window::Settings {
-            size: Size::new(1080.0, 720.0),
-            min_size: Some(Size::new(760.0, 500.0)),
+            size: Size::new(1180.0, 750.0),
+            min_size: Some(Size::new(820.0, 520.0)),
             position: window::Position::Centered,
             ..window::Settings::default()
         })

@@ -34,8 +34,12 @@ pub enum BackendCommand {
         thread_id: String,
         before_timestamp_ms: i64,
     },
-    /// Ghim hoặc bỏ ghim cuộc trò chuyện trên Sidebar.
+    /// Ghim hoặc bỏ ghim cuộc trò chuyện trên danh sách.
     TogglePinThread {
+        thread_id: String,
+    },
+    /// Tắt hoặc bật thông báo cuộc trò chuyện.
+    ToggleMuteThread {
         thread_id: String,
     },
 

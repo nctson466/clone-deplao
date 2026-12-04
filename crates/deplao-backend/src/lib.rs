@@ -279,6 +279,18 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                     }
                 }
 
+                BackendCommand::ToggleMuteThread { thread_id } => {
+                    if let Ok(mut threads) = store.load_threads()
+                        && let Some(target) = threads.iter_mut().find(|t| t.id == thread_id)
+                    {
+                        target.is_muted = !target.is_muted;
+                        let _ = store.upsert_thread(target);
+                        if let Ok(sorted) = store.load_threads() {
+                            let _ = evt_tx.send(BackendEvent::ThreadsUpdated { threads: sorted });
+                        }
+                    }
+                }
+
                 BackendCommand::SendTextMessage {
                     thread_id,
                     text,
@@ -590,7 +602,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
 
                 BackendCommand::CreateGroup { name, member_names } => {
                     let clean_name = if name.trim().is_empty() {
-                        "Nhóm Mới Rust".to_string()
+                        "Nhóm trò chuyện mới".to_string()
                     } else {
                         name.trim().to_string()
                     };
@@ -603,7 +615,7 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                         display_name: "Nguyễn Công Sơn (Bạn)".into(),
                         role: GroupRole::Owner,
                         is_online: true,
-                        avatar_color: 0x2563EB,
+                        avatar_color: 0x0068FF,
                     }];
                     for (idx, m_name) in member_names.into_iter().enumerate() {
                         members.push(GroupMember {
@@ -623,9 +635,9 @@ pub fn start_worker_stream() -> UnboundedReceiverStream<WorkerOutput> {
                         kind: ThreadKind::Group {
                             members,
                             my_role: GroupRole::Owner,
-                            topic: Some("Nhóm mới khởi tạo trực tiếp trên Dép Lào Desktop".into()),
+                            topic: Some("Nhóm trò chuyện".into()),
                         },
-                        last_message_preview: format!("🎉 Bạn đã tạo nhóm \"{clean_name}\""),
+                        last_message_preview: format!("Bạn đã tạo nhóm \"{clean_name}\""),
                         last_time_label: "Vừa xong".into(),
                         last_timestamp_ms: ts_ms,
                         unread_count: 0,

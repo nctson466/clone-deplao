@@ -26,11 +26,26 @@ pub const MAX_IMAGE_HANDLE_CACHE: usize = 16;
 pub const SEARCH_INPUT_ID: &str = "sidebar-search";
 pub const COMPOSER_ID: &str = "chat-composer";
 
+/// Tab điều hướng chính trên cột dọc `64px` bên trái cùng của Zalo PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryNav {
+    Messages,
+    Contacts,
+}
+
+/// Tab trên màn hình Đăng nhập Zalo PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthTab {
+    QrCode,
+    SessionToken,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarFilter {
     All,
     Unread,
     Groups,
+    Pinned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,49 +60,50 @@ pub struct DepLaoApp {
     pub backend_mode: BackendMode,
     pub connection_status: ConnectionStatus,
     pub auth_state: AuthState,
+    pub auth_tab: AuthTab,
     pub cached_qr_widget_data: Option<qr_code::Data>,
     pub current_user: Option<UserProfile>,
 
-    // Form đăng nhập nâng cao bằng Cookie + IMEI
-    pub show_manual_cookie_login: bool,
+    // Form đăng nhập bằng Phiên / Cookie
     pub manual_cookie_input: String,
     pub manual_imei_input: String,
     pub manual_enk_input: String,
 
-    // Sidebar & Danh sách hội thoại
+    // Điều hướng chính & Danh sách hội thoại
+    pub primary_nav: PrimaryNav,
     pub search_query: String,
     pub sidebar_filter: SidebarFilter,
     pub threads: Vec<ThreadSummary>,
     pub active_thread_id: Option<String>,
 
-    // Cửa sổ tin nhắn hiện tại trên RAM + Cờ phân trang SQLite
+    // Cửa sổ tin nhắn hiện tại + cờ phân trang lịch sử
     pub messages: VecDeque<ChatMessage>,
     pub has_older_messages: bool,
-    pub sqlite_total_messages: usize,
 
     // Tìm kiếm nội bộ trong hội thoại
     pub show_in_chat_search: bool,
     pub in_chat_search_query: String,
 
-    // Khung soạn thảo, Trả lời trích dẫn, @mention & Sticker Popover
+    // Khung soạn thảo, Trả lời trích dẫn, @mention, Bảng chọn cảm xúc & Sticker Popover
     pub composer: text_editor::Content,
     pub pending_mentions: Vec<MentionSpan>,
     pub active_reply_quote: Option<QuotedMessage>,
+    pub active_reaction_picker_msg_id: Option<String>,
     pub show_sticker_picker: bool,
     pub selected_sticker_pack_idx: usize,
 
-    // Group Info Drawer (Cột thứ 3 bên phải - Lazy) & Modal Tạo nhóm / Lightbox
+    // Cột Thông tin hội thoại bên phải & Các hộp thoại (Tạo nhóm, Cài đặt, Xem ảnh Lightbox)
     pub show_group_drawer: bool,
     pub drawer_tab: DrawerTab,
     pub new_member_input: String,
     pub show_create_group_modal: bool,
     pub create_group_name_input: String,
     pub create_group_selected_members: Vec<String>,
+    pub show_settings_modal: bool,
     pub lightbox_photo: Option<PhotoAttachment>,
 
-    // Thông báo ngắn & Chỉ số tài nguyên
+    // Thông báo trạng thái ngắn
     pub banner_notice: Option<String>,
-    pub physical_ram_bytes: Option<usize>,
     photo_handle_cache: RefCell<BoundedLruCache<String, image::Handle>>,
 }
 
@@ -98,10 +114,10 @@ pub enum Message {
     KeyboardEvent(keyboard::Event),
 
     // Luồng Đăng nhập QR & Phiên
+    SetAuthTab(AuthTab),
     SwitchBackendMode(BackendMode),
     RefreshQrCode,
     SimulateQrStep,
-    ToggleManualCookieForm,
     ManualCookieChanged(String),
     ManualImeiChanged(String),
     ManualEnkChanged(String),
@@ -111,17 +127,22 @@ pub enum Message {
     ReconnectAfterConflict,
     DismissBanner,
 
-    // Sidebar & Điều hướng hội thoại
+    // Điều hướng chính & Danh sách hội thoại
+    SetPrimaryNav(PrimaryNav),
+    OpenMyCloud,
+    TogglePinnedFilterShortcut,
     SearchChanged(String),
     ClearSearch,
     SetSidebarFilter(SidebarFilter),
     SelectThread(String),
     TogglePinActiveThread,
+    ToggleMuteActiveThread,
     LoadOlderHistory,
 
-    // Tìm kiếm trong khung chat, Ghim tin & Reaction
+    // Tìm kiếm trong khung chat, Ghim tin, Gọi & Reaction
     ToggleInChatSearch,
     InChatSearchChanged(String),
+    TriggerCallNotice(&'static str),
     PinMessage {
         thread_id: String,
         msg_id: String,
@@ -130,6 +151,7 @@ pub enum Message {
         thread_id: String,
         msg_id: String,
     },
+    ToggleReactionPicker(String),
     ReactToMessage {
         thread_id: String,
         msg_id: String,
@@ -140,6 +162,8 @@ pub enum Message {
     // Composer, Reply, @mention, Sticker, Ảnh & Tệp
     ComposerAction(text_editor::Action),
     SendComposerMessage,
+    SendQuickLike,
+    PromptAtMention,
     StartReply(QuotedMessage),
     CancelReply,
     InsertMention {
@@ -160,8 +184,10 @@ pub enum Message {
     },
     OpenPhotoLightbox(PhotoAttachment),
 
-    // Quản lý Nhóm & Overlays
+    // Cột Thông tin hội thoại, Quản lý Nhóm & Modals
     ToggleGroupDrawer,
+    OpenDrawerMembers,
+    OpenDrawerPins,
     SetDrawerTab(DrawerTab),
     NewMemberInputChanged(String),
     AddMemberToActiveGroup,
@@ -178,6 +204,7 @@ pub enum Message {
     CreateGroupNameChanged(String),
     ToggleCreateGroupCandidate(String),
     ConfirmCreateGroup,
+    OpenSettingsModal,
     CloseModals,
 }
 
@@ -189,7 +216,7 @@ impl Default for DepLaoApp {
 
 impl DepLaoApp {
     pub fn new() -> Self {
-        let initial_qr = "https://zalo.me/qr/deplao-rust-init";
+        let initial_qr = "https://zalo.me/qr/zalo-pc-login";
         Self {
             backend_handle: None,
             backend_mode: BackendMode::MockDemo,
@@ -199,14 +226,15 @@ impl DepLaoApp {
                 qr_image_png: None,
                 remaining_secs: 100,
             },
+            auth_tab: AuthTab::QrCode,
             cached_qr_widget_data: qr_code::Data::new(initial_qr).ok(),
             current_user: None,
 
-            show_manual_cookie_login: false,
             manual_cookie_input: String::new(),
             manual_imei_input: String::new(),
             manual_enk_input: String::new(),
 
+            primary_nav: PrimaryNav::Messages,
             search_query: String::new(),
             sidebar_filter: SidebarFilter::All,
             threads: Vec::new(),
@@ -214,7 +242,6 @@ impl DepLaoApp {
 
             messages: VecDeque::with_capacity(MAX_IN_MEMORY_MESSAGES),
             has_older_messages: false,
-            sqlite_total_messages: 0,
 
             show_in_chat_search: false,
             in_chat_search_query: String::new(),
@@ -222,6 +249,7 @@ impl DepLaoApp {
             composer: text_editor::Content::new(),
             pending_mentions: Vec::new(),
             active_reply_quote: None,
+            active_reaction_picker_msg_id: None,
             show_sticker_picker: false,
             selected_sticker_pack_idx: 0,
 
@@ -234,15 +262,15 @@ impl DepLaoApp {
                 "Đỗ Minh Quân".to_string(),
                 "Nguyễn Thị Minh Ánh".to_string(),
             ],
+            show_settings_modal: false,
             lightbox_photo: None,
 
             banner_notice: None,
-            physical_ram_bytes: sample_physical_ram(),
             photo_handle_cache: RefCell::new(BoundedLruCache::new(MAX_IMAGE_HANDLE_CACHE)),
         }
     }
 
-    /// Khởi tạo sẵn trạng thái đã đăng nhập trên dữ liệu Mock SQLite (phục vụ kiểm thử nhanh & chụp demo).
+    /// Khởi tạo sẵn trạng thái đã đăng nhập trên dữ liệu mẫu (phục vụ trải nghiệm nhanh & kiểm thử).
     pub fn new_authenticated_demo() -> Self {
         let store =
             deplao_backend::store::ChatStore::open_in_memory().expect("SQLite in-memory sẵn sàng");
@@ -254,7 +282,6 @@ impl DepLaoApp {
             .as_deref()
             .and_then(|tid| store.load_recent_messages(tid, MAX_IN_MEMORY_MESSAGES).ok())
             .unwrap_or_default();
-        let total = store.count_total_messages().unwrap_or(0);
 
         let mut app = Self::new();
         app.connection_status = ConnectionStatus::ConnectedMock;
@@ -264,7 +291,6 @@ impl DepLaoApp {
         app.active_thread_id = active_id;
         app.messages = recent.into_iter().collect();
         app.has_older_messages = has_older;
-        app.sqlite_total_messages = total;
         app
     }
 
@@ -274,14 +300,11 @@ impl DepLaoApp {
 
     pub fn title(&self) -> String {
         match &self.auth_state {
-            AuthState::Authenticated(_) => {
-                let name = self
-                    .active_thread()
-                    .map(|t| t.name.as_str())
-                    .unwrap_or("Tin nhắn");
-                format!("Dép Lào — {name}")
-            }
-            _ => "Dép Lào Desktop — Đăng nhập QR".to_string(),
+            AuthState::Authenticated(_) => match self.active_thread() {
+                Some(t) => format!("Zalo — {}", t.name),
+                None => "Zalo".to_string(),
+            },
+            _ => "Zalo — Đăng nhập".to_string(),
         }
     }
 
@@ -292,26 +315,19 @@ impl DepLaoApp {
     pub fn subscription(&self) -> Subscription<Message> {
         let worker_sub =
             Subscription::run(deplao_backend::start_worker_stream).map(Message::Backend);
-        let tick_sub = iced::time::every(Duration::from_secs(1)).map(|_| Message::TickSecond);
         let key_sub = keyboard::listen().map(Message::KeyboardEvent);
 
-        Subscription::batch([worker_sub, tick_sub, key_sub])
+        if matches!(self.auth_state, AuthState::QrReady { .. }) {
+            let tick_sub = iced::time::every(Duration::from_secs(1)).map(|_| Message::TickSecond);
+            Subscription::batch([worker_sub, tick_sub, key_sub])
+        } else {
+            Subscription::batch([worker_sub, key_sub])
+        }
     }
 
     pub fn active_thread(&self) -> Option<&ThreadSummary> {
         let active_id = self.active_thread_id.as_deref()?;
         self.threads.iter().find(|t| t.id == active_id)
-    }
-
-    pub fn formatted_ram_label(&self) -> String {
-        match self.physical_ram_bytes {
-            Some(b) => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
-            None => "N/A".to_string(),
-        }
-    }
-
-    pub fn image_handle_cache_len(&self) -> usize {
-        self.photo_handle_cache.borrow().len()
     }
 
     pub fn resolve_photo_handle(&self, photo: &PhotoAttachment) -> image::Handle {
@@ -342,7 +358,6 @@ impl DepLaoApp {
             },
 
             Message::TickSecond => {
-                self.physical_ram_bytes = sample_physical_ram();
                 if let AuthState::QrReady {
                     ref mut remaining_secs,
                     ..
@@ -379,8 +394,13 @@ impl DepLaoApp {
             }
             Message::KeyboardEvent(_) => {}
 
+            Message::SetAuthTab(tab) => {
+                self.auth_tab = tab;
+            }
+
             Message::SwitchBackendMode(mode) => {
                 self.backend_mode = mode;
+                self.show_settings_modal = false;
                 self.send_cmd(BackendCommand::SwitchMode(mode));
             }
 
@@ -391,22 +411,16 @@ impl DepLaoApp {
             Message::SimulateQrStep => {
                 if self.backend_handle.is_some() {
                     self.send_cmd(BackendCommand::SimulateQrScanStep);
+                } else if matches!(self.auth_state, AuthState::QrReady { .. }) {
+                    self.auth_state = AuthState::QrScanned {
+                        scanner_name: "Nguyễn Công Sơn".into(),
+                        avatar_url: None,
+                    };
                 } else {
-                    // Hỗ trợ kiểm thử đơn lập không chạy vòng lặp Subscription nền
-                    if matches!(self.auth_state, AuthState::QrReady { .. }) {
-                        self.auth_state = AuthState::QrScanned {
-                            scanner_name: "Nguyễn Công Sơn".into(),
-                            avatar_url: None,
-                        };
-                    } else {
-                        *self = Self::new_authenticated_demo();
-                    }
+                    *self = Self::new_authenticated_demo();
                 }
             }
 
-            Message::ToggleManualCookieForm => {
-                self.show_manual_cookie_login = !self.show_manual_cookie_login;
-            }
             Message::ManualCookieChanged(v) => self.manual_cookie_input = v,
             Message::ManualImeiChanged(v) => self.manual_imei_input = v,
             Message::ManualEnkChanged(v) => self.manual_enk_input = v,
@@ -428,14 +442,23 @@ impl DepLaoApp {
             }
 
             Message::LogoutRequested => {
+                self.show_settings_modal = false;
                 self.current_user = None;
                 self.threads.clear();
                 self.messages.clear();
                 self.photo_handle_cache.borrow_mut().clear();
+                if self.backend_handle.is_none() {
+                    self.auth_state = AuthState::QrReady {
+                        qr_payload: "https://zalo.me/qr/zalo-pc-login".into(),
+                        qr_image_png: None,
+                        remaining_secs: 100,
+                    };
+                }
                 self.send_cmd(BackendCommand::Logout);
             }
 
             Message::SimulateSessionConflict => {
+                self.show_settings_modal = false;
                 self.connection_status = ConnectionStatus::SessionConflict;
                 self.send_cmd(BackendCommand::SimulateSessionConflict);
             }
@@ -446,7 +469,7 @@ impl DepLaoApp {
                 } else {
                     self.connection_status = ConnectionStatus::ConnectedMock;
                     self.banner_notice =
-                        Some("Đã khôi phục kết nối phiên thành công!".to_string());
+                        Some("Đã khôi phục kết nối phiên làm việc thành công".to_string());
                 }
             }
 
@@ -454,34 +477,35 @@ impl DepLaoApp {
                 self.banner_notice = None;
             }
 
+            Message::SetPrimaryNav(nav) => {
+                self.primary_nav = nav;
+                if nav == PrimaryNav::Messages && self.sidebar_filter == SidebarFilter::Pinned {
+                    self.sidebar_filter = SidebarFilter::All;
+                }
+            }
+
+            Message::OpenMyCloud => {
+                self.primary_nav = PrimaryNav::Messages;
+                self.sidebar_filter = SidebarFilter::All;
+                return self.select_thread_internal("dm-my-cloud".to_string());
+            }
+
+            Message::TogglePinnedFilterShortcut => {
+                self.primary_nav = PrimaryNav::Messages;
+                self.sidebar_filter = if self.sidebar_filter == SidebarFilter::Pinned {
+                    SidebarFilter::All
+                } else {
+                    SidebarFilter::Pinned
+                };
+            }
+
             Message::SearchChanged(q) => self.search_query = q,
             Message::ClearSearch => self.search_query.clear(),
             Message::SetSidebarFilter(f) => self.sidebar_filter = f,
 
             Message::SelectThread(tid) => {
-                if self.active_thread_id.as_deref() != Some(tid.as_str()) {
-                    self.active_thread_id = Some(tid.clone());
-                    self.active_reply_quote = None;
-                    self.show_sticker_picker = false;
-                    self.messages.clear();
-                    self.has_older_messages = false;
-                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
-                        t.unread_count = 0;
-                    }
-                    if self.backend_handle.is_none()
-                        && let Ok(store) = deplao_backend::store::ChatStore::open_in_memory()
-                    {
-                        deplao_backend::mock::seed_mock_store_if_empty(&store);
-                        if let Ok((recent, has_older)) =
-                            store.load_recent_messages(&tid, MAX_IN_MEMORY_MESSAGES)
-                        {
-                            self.messages = recent.into_iter().collect();
-                            self.has_older_messages = has_older;
-                        }
-                    }
-                    self.send_cmd(BackendCommand::SelectThread { thread_id: tid });
-                    return operation::focus(COMPOSER_ID);
-                }
+                self.primary_nav = PrimaryNav::Messages;
+                return self.select_thread_internal(tid);
             }
 
             Message::TogglePinActiveThread => {
@@ -493,6 +517,20 @@ impl DepLaoApp {
                         t.is_pinned = !t.is_pinned;
                     }
                     self.send_cmd(BackendCommand::TogglePinThread {
+                        thread_id: tid_clone,
+                    });
+                }
+            }
+
+            Message::ToggleMuteActiveThread => {
+                if let Some(ref tid) = self.active_thread_id {
+                    let tid_clone = tid.clone();
+                    if self.backend_handle.is_none()
+                        && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid_clone)
+                    {
+                        t.is_muted = !t.is_muted;
+                    }
+                    self.send_cmd(BackendCommand::ToggleMuteThread {
                         thread_id: tid_clone,
                     });
                 }
@@ -518,11 +556,16 @@ impl DepLaoApp {
             }
             Message::InChatSearchChanged(q) => self.in_chat_search_query = q,
 
+            Message::TriggerCallNotice(notice) => {
+                self.banner_notice = Some(notice.to_string());
+            }
+
             Message::PinMessage { thread_id, msg_id } => {
                 if self.backend_handle.is_none()
                     && let Some(msg) = self.messages.iter().find(|m| m.id == msg_id).cloned()
                     && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
                 {
+                    t.pinned_messages.retain(|p| p.msg_id != msg_id);
                     t.pinned_messages.insert(
                         0,
                         deplao_core::PinnedMessage {
@@ -545,12 +588,20 @@ impl DepLaoApp {
                 self.send_cmd(BackendCommand::UnpinMessage { thread_id, msg_id });
             }
 
+            Message::ToggleReactionPicker(msg_id) => {
+                if self.active_reaction_picker_msg_id.as_deref() == Some(msg_id.as_str()) {
+                    self.active_reaction_picker_msg_id = None;
+                } else {
+                    self.active_reaction_picker_msg_id = Some(msg_id);
+                }
+            }
+
             Message::ReactToMessage {
                 thread_id,
                 msg_id,
                 reaction,
             } => {
-                // Cập nhật lạc quan (Optimistic UI) ngay tức thì
+                self.active_reaction_picker_msg_id = None;
                 if let Some(m) = self.messages.iter_mut().find(|m| m.id == msg_id) {
                     if let Some(existing) =
                         m.reactions.iter_mut().find(|r| r.reaction == reaction)
@@ -576,7 +627,7 @@ impl DepLaoApp {
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text_to_copy);
                 }
-                self.banner_notice = Some("Đã sao chép nội dung tin nhắn vào Clipboard".into());
+                self.banner_notice = Some("Đã sao chép tin nhắn".into());
             }
 
             Message::ComposerAction(action) => {
@@ -594,34 +645,27 @@ impl DepLaoApp {
                     let mentions = std::mem::take(&mut self.pending_mentions);
                     self.composer = text_editor::Content::new();
                     self.show_sticker_picker = false;
-
-                    if self.backend_handle.is_none() {
-                        self.push_local_optimistic_message(ChatMessage {
-                            id: format!("offline-msg-{}", self.messages.len() + 1),
-                            thread_id: tid.clone(),
-                            sender_id: "u-self".into(),
-                            sender_name: "Bạn".into(),
-                            sender_avatar_color: 0x2563EB,
-                            is_self: true,
-                            timestamp_ms: 1_764_850_000_000,
-                            time_label: "Vừa xong".into(),
-                            content: deplao_core::MessageContent::Text {
-                                text: clean_text.clone(),
-                                mentions: mentions.clone(),
-                            },
-                            quote: quote.clone(),
-                            reactions: Vec::new(),
-                            status: deplao_core::DeliveryStatus::Seen,
-                        });
-                    }
-
-                    self.send_cmd(BackendCommand::SendTextMessage {
-                        thread_id: tid,
-                        text: clean_text,
-                        mentions,
-                        quote,
-                    });
+                    self.dispatch_outgoing_text(tid, clean_text, mentions, quote);
                 }
+            }
+
+            Message::SendQuickLike => {
+                if let Some(tid) = self.active_thread_id.clone() {
+                    let quote = self.active_reply_quote.take();
+                    self.dispatch_outgoing_text(tid, "👍".to_string(), Vec::new(), quote);
+                }
+            }
+
+            Message::PromptAtMention => {
+                let mut existing = self.composer.text();
+                let trimmed_len = existing.trim_end_matches('\n').len();
+                existing.truncate(trimmed_len);
+                if !existing.is_empty() && !existing.ends_with(' ') {
+                    existing.push(' ');
+                }
+                existing.push('@');
+                self.composer = text_editor::Content::with_text(&existing);
+                return operation::focus(COMPOSER_ID);
             }
 
             Message::StartReply(quoted) => {
@@ -671,7 +715,7 @@ impl DepLaoApp {
                             thread_id: tid.clone(),
                             sender_id: "u-self".into(),
                             sender_name: "Bạn".into(),
-                            sender_avatar_color: 0x2563EB,
+                            sender_avatar_color: 0x0068FF,
                             is_self: true,
                             timestamp_ms: 1_764_850_005_000,
                             time_label: "Vừa xong".into(),
@@ -770,13 +814,13 @@ impl DepLaoApp {
 
                     let (w, h, png_bytes, title) = match pasted_img {
                         Some((w, h, png)) => {
-                            (w, h, png, "Ảnh_chụp_màn_hình_Clipboard.png".to_string())
+                            (w, h, png, "Ảnh_chụp_màn_hình.png".to_string())
                         }
                         None => (
                             420,
                             240,
                             generate_artwork_png(420, 240, 1),
-                            "Ảnh_dán_nhanh_Clipboard.png".to_string(),
+                            "Ảnh_chụp_nhanh.png".to_string(),
                         ),
                     };
 
@@ -787,7 +831,7 @@ impl DepLaoApp {
                             thread_id: tid.clone(),
                             sender_id: "u-self".into(),
                             sender_name: "Bạn".into(),
-                            sender_avatar_color: 0x2563EB,
+                            sender_avatar_color: 0x0068FF,
                             is_self: true,
                             timestamp_ms: 1_764_850_010_000,
                             time_label: "Vừa xong".into(),
@@ -800,7 +844,7 @@ impl DepLaoApp {
                                     png_bytes: png_bytes.clone(),
                                     remote_url: None,
                                 }],
-                                caption: Some("Đã dán nhanh ảnh từ Clipboard".into()),
+                                caption: Some("Ảnh chụp màn hình vừa gửi".into()),
                             },
                             quote: quote.clone(),
                             reactions: Vec::new(),
@@ -813,7 +857,7 @@ impl DepLaoApp {
                         width: w,
                         height: h,
                         png_bytes,
-                        caption: Some("Đã dán nhanh ảnh từ Clipboard".into()),
+                        caption: Some("Ảnh chụp màn hình vừa gửi".into()),
                         quote,
                     });
                 }
@@ -836,6 +880,16 @@ impl DepLaoApp {
 
             Message::ToggleGroupDrawer => {
                 self.show_group_drawer = !self.show_group_drawer;
+            }
+
+            Message::OpenDrawerMembers => {
+                self.show_group_drawer = true;
+                self.drawer_tab = DrawerTab::Members;
+            }
+
+            Message::OpenDrawerPins => {
+                self.show_group_drawer = true;
+                self.drawer_tab = DrawerTab::Pins;
             }
 
             Message::SetDrawerTab(tab) => {
@@ -928,7 +982,7 @@ impl DepLaoApp {
 
             Message::ConfirmCreateGroup => {
                 let gname = if self.create_group_name_input.trim().is_empty() {
-                    "Nhóm Dự Án Mới".to_string()
+                    "Nhóm trò chuyện mới".to_string()
                 } else {
                     self.create_group_name_input.trim().to_string()
                 };
@@ -943,7 +997,7 @@ impl DepLaoApp {
                         display_name: "Nguyễn Công Sơn (Bạn)".into(),
                         role: GroupRole::Owner,
                         is_online: true,
-                        avatar_color: 0x2563EB,
+                        avatar_color: 0x0068FF,
                     }];
                     for (i, n) in chosen.iter().enumerate() {
                         members.push(deplao_core::GroupMember {
@@ -964,9 +1018,9 @@ impl DepLaoApp {
                             kind: deplao_core::ThreadKind::Group {
                                 members,
                                 my_role: GroupRole::Owner,
-                                topic: Some("Nhóm mới khởi tạo".into()),
+                                topic: Some("Nhóm trò chuyện".into()),
                             },
-                            last_message_preview: format!("🎉 Bạn đã tạo nhóm \"{gname}\""),
+                            last_message_preview: format!("Bạn đã tạo nhóm \"{gname}\""),
                             last_time_label: "Vừa xong".into(),
                             last_timestamp_ms: 1_764_860_000_000,
                             unread_count: 0,
@@ -1006,21 +1060,28 @@ impl DepLaoApp {
                 });
             }
 
+            Message::OpenSettingsModal => {
+                self.show_settings_modal = true;
+            }
+
             Message::CloseModals => {
                 self.lightbox_photo = None;
                 self.show_create_group_modal = false;
+                self.show_settings_modal = false;
             }
         }
 
         Task::none()
     }
 
+    /// Bố cục 4 vùng chuẩn Zalo PC (Nav Rail 64px + Danh sách 316px + Khung Chat Fill + Thông tin 320px).
     pub fn view(&self) -> Element<'_, Message> {
         if !matches!(self.auth_state, AuthState::Authenticated(_)) {
             return views::auth::view_auth_screen(self);
         }
 
         let mut base_row = row![
+            views::nav_rail::view_nav_rail(self),
             views::sidebar::view_sidebar(self),
             views::chat::view_chat_pane(self),
         ]
@@ -1043,9 +1104,82 @@ impl DepLaoApp {
                 .width(Fill)
                 .height(Fill)
                 .into()
+        } else if self.show_settings_modal {
+            stack![base_el, views::overlays::view_settings_modal(self)]
+                .width(Fill)
+                .height(Fill)
+                .into()
         } else {
             base_el
         }
+    }
+
+    fn select_thread_internal(&mut self, tid: String) -> Task<Message> {
+        if self.active_thread_id.as_deref() != Some(tid.as_str()) {
+            self.active_thread_id = Some(tid.clone());
+            self.active_reply_quote = None;
+            self.active_reaction_picker_msg_id = None;
+            self.show_sticker_picker = false;
+            self.messages.clear();
+            self.has_older_messages = false;
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                t.unread_count = 0;
+            }
+            if self.backend_handle.is_none()
+                && let Ok(store) = deplao_backend::store::ChatStore::open_in_memory()
+            {
+                deplao_backend::mock::seed_mock_store_if_empty(&store);
+                if let Ok((recent, has_older)) =
+                    store.load_recent_messages(&tid, MAX_IN_MEMORY_MESSAGES)
+                {
+                    self.messages = recent.into_iter().collect();
+                    self.has_older_messages = has_older;
+                }
+            }
+            self.send_cmd(BackendCommand::SelectThread { thread_id: tid });
+            return operation::focus(COMPOSER_ID);
+        }
+        Task::none()
+    }
+
+    fn dispatch_outgoing_text(
+        &mut self,
+        tid: String,
+        clean_text: String,
+        mentions: Vec<MentionSpan>,
+        quote: Option<QuotedMessage>,
+    ) {
+        if self.backend_handle.is_none() {
+            let preview_text = format!("Bạn: {clean_text}");
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                t.last_message_preview = preview_text;
+                t.last_time_label = "Vừa xong".into();
+            }
+            self.push_local_optimistic_message(ChatMessage {
+                id: format!("offline-msg-{}", self.messages.len() + 1),
+                thread_id: tid.clone(),
+                sender_id: "u-self".into(),
+                sender_name: "Bạn".into(),
+                sender_avatar_color: 0x0068FF,
+                is_self: true,
+                timestamp_ms: 1_764_850_000_000,
+                time_label: "Vừa xong".into(),
+                content: deplao_core::MessageContent::Text {
+                    text: clean_text.clone(),
+                    mentions: mentions.clone(),
+                },
+                quote: quote.clone(),
+                reactions: Vec::new(),
+                status: deplao_core::DeliveryStatus::Seen,
+            });
+        }
+
+        self.send_cmd(BackendCommand::SendTextMessage {
+            thread_id: tid,
+            text: clean_text,
+            mentions,
+            quote,
+        });
     }
 
     fn apply_backend_event(&mut self, ev: BackendEvent) {
@@ -1071,25 +1205,23 @@ impl DepLaoApp {
                 active_thread_id,
                 active_messages,
                 has_older_messages,
-                sqlite_total_messages,
+                ..
             } => {
                 self.current_user = Some(profile);
                 self.threads = threads;
                 self.active_thread_id = active_thread_id;
                 self.messages = active_messages.into_iter().collect();
                 self.has_older_messages = has_older_messages;
-                self.sqlite_total_messages = sqlite_total_messages;
             }
             BackendEvent::ThreadMessagesLoaded {
                 thread_id,
                 messages,
                 has_older,
-                sqlite_total_messages,
+                ..
             } => {
                 self.active_thread_id = Some(thread_id);
                 self.messages = messages.into_iter().collect();
                 self.has_older_messages = has_older;
-                self.sqlite_total_messages = sqlite_total_messages;
             }
             BackendEvent::ThreadsUpdated { threads } => {
                 self.threads = threads;
@@ -1097,12 +1229,9 @@ impl DepLaoApp {
             BackendEvent::MessageUpserted {
                 thread_id,
                 message,
-                sqlite_total_messages,
+                ..
             } => {
                 let message = *message;
-                if sqlite_total_messages > 0 {
-                    self.sqlite_total_messages = sqlite_total_messages;
-                }
                 if self.active_thread_id.as_deref() == Some(thread_id.as_str()) {
                     if let Some(existing) = self.messages.iter_mut().find(|m| m.id == message.id) {
                         *existing = message;
@@ -1148,7 +1277,7 @@ impl DepLaoApp {
                 }
             }
             BackendEvent::DesktopNotification { title, body, .. } => {
-                self.banner_notice = Some(format!("🔔 {title}: {body}"));
+                self.banner_notice = Some(format!("{title}: {body}"));
             }
             BackendEvent::BannerNotice(msg) => {
                 self.banner_notice = Some(msg);
@@ -1169,6 +1298,10 @@ impl DepLaoApp {
             self.lightbox_photo = None;
         } else if self.show_create_group_modal {
             self.show_create_group_modal = false;
+        } else if self.show_settings_modal {
+            self.show_settings_modal = false;
+        } else if self.active_reaction_picker_msg_id.is_some() {
+            self.active_reaction_picker_msg_id = None;
         } else if self.show_sticker_picker {
             self.show_sticker_picker = false;
         } else if self.active_reply_quote.is_some() {
@@ -1189,10 +1322,10 @@ impl DepLaoApp {
     }
 }
 
-/// Xử lý phím tắt chuyên biệt cho bộ gõ UniKey / EVKey trên Windows 10/11:
-/// - `Enter` (không kèm `Shift`) -> gửi tin nhắn sạch, không lọt ký tự xuống dòng.
+/// Xử lý phím tắt cho khung soạn thảo Zalo PC (tương thích hoàn toàn với UniKey / EVKey trên Windows 10/11):
+/// - `Enter` (không kèm `Shift`) -> gửi tin nhắn ngay.
 /// - `Shift + Enter` -> xuống dòng mới.
-/// - Nếu bộ gõ dùng *Unicode tổ hợp* (NFD) hoặc bơm nhiều ký tự trong 1 sự kiện phím, bảo toàn qua `Binding::Sequence`.
+/// - Bảo toàn tổ hợp ký tự tiếng Việt đa mã (`Binding::Sequence`).
 pub fn composer_key_binding(
     key_press: text_editor::KeyPress,
 ) -> Option<text_editor::Binding<Message>> {
@@ -1229,8 +1362,4 @@ pub fn composer_key_binding(
     }
 
     text_editor::Binding::from_key_press(key_press)
-}
-
-fn sample_physical_ram() -> Option<usize> {
-    memory_stats::memory_stats().map(|stats| stats.physical_mem)
 }

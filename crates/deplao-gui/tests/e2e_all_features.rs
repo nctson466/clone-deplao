@@ -2,10 +2,10 @@ use std::fs::File;
 use std::path::Path;
 
 use deplao_backend::WorkerOutput;
-use deplao_core::{
-    AuthState, BackendEvent, GroupRole, ZaloReaction, builtin_sticker_packs,
+use deplao_core::{AuthState, BackendEvent, GroupRole, ZaloReaction, builtin_sticker_packs};
+use deplao_gui::{
+    COMPOSER_ID, DepLaoApp, DrawerTab, Message, PrimaryNav, SEARCH_INPUT_ID, SidebarFilter,
 };
-use deplao_gui::{COMPOSER_ID, DepLaoApp, DrawerTab, Message, SEARCH_INPUT_ID, SidebarFilter};
 use iced::keyboard::{self, Modifiers, key};
 use iced::widget::Id;
 use iced::{Event, Font, Settings, Size};
@@ -18,7 +18,7 @@ fn build_simulator(app: &DepLaoApp) -> Simulator<'_, Message> {
         default_font: Font::with_name("DejaVu Sans"),
         ..Settings::default()
     };
-    Simulator::with_size(settings, Size::new(1180.0, 760.0), app.view())
+    Simulator::with_size(settings, Size::new(1240.0, 760.0), app.view())
 }
 
 #[test]
@@ -26,24 +26,25 @@ fn qr_login_three_step_flow_transitions_into_authenticated_chat() {
     let mut app = DepLaoApp::new();
     assert!(matches!(app.auth_state, AuthState::QrReady { .. }));
 
-    // Bước 1: Màn hình QR sẵn sàng -> Bấm Mô phỏng Quét QR
+    // Bước 1: Màn hình QR sẵn sàng -> Bấm Quét mã QR (Trải nghiệm)
     {
         let mut ui = build_simulator(&app);
-        assert!(ui.find("Dép Lào Desktop").is_ok());
-        ui.click("📱 Mô phỏng Quét QR")
-            .expect("Nút mô phỏng quét QR phải hiển thị");
+        assert!(ui.find("Zalo").is_ok());
+        ui.click("Quét mã QR (Trải nghiệm)")
+            .expect("Nút quét mã QR trải nghiệm phải hiển thị");
         for msg in ui.into_messages() {
             let _ = app.update(msg);
         }
     }
     assert!(matches!(app.auth_state, AuthState::QrScanned { .. }));
 
-    // Bước 2: Đã quét trên điện thoại -> Bấm Xác nhận
+    // Bước 2: Đã quét trên điện thoại -> Bấm Xác nhận đăng nhập
     {
         let mut ui = build_simulator(&app);
-        assert!(ui.find("Đã quét bởi Nguyễn Công Sơn").is_ok());
-        ui.click("✅ Xác nhận trên điện thoại (Demo)")
-            .expect("Nút xác nhận đăng nhập trên điện thoại phải hiển thị");
+        assert!(ui.find("Nguyễn Công Sơn").is_ok());
+        assert!(ui.find("Đã quét mã QR thành công").is_ok());
+        ui.click("Xác nhận đăng nhập")
+            .expect("Nút xác nhận đăng nhập phải hiển thị");
         for msg in ui.into_messages() {
             let _ = app.update(msg);
         }
@@ -51,18 +52,19 @@ fn qr_login_three_step_flow_transitions_into_authenticated_chat() {
 
     assert!(matches!(app.auth_state, AuthState::Authenticated(_)));
     let mut main_ui = build_simulator(&app);
-    assert!(main_ui.find("Nhóm Đồ Án Tốt Nghiệp K68").is_ok());
+    assert!(main_ui.find("Team Thiết Kế Sản Phẩm Q4").is_ok());
+    assert!(main_ui.find("Cloud của tôi").is_ok());
 }
 
 #[test]
-fn unikey_vietnamese_search_reply_reaction_sticker_and_group_management() {
+fn zalo_pc_navigation_search_reply_reaction_sticker_and_group_management() {
     let mut app = DepLaoApp::new_authenticated_demo();
 
-    // 1. Kiểm tra lọc tiếng Việt không dấu trên Sidebar
+    // 1. Kiểm tra lọc tiếng Việt không dấu trên cột Danh sách hội thoại
     {
         let mut ui = build_simulator(&app);
         ui.click(Id::new(SEARCH_INPUT_ID))
-            .expect("Focus ô tìm kiếm Sidebar");
+            .expect("Focus ô tìm kiếm");
         let _ = ui.typewrite("dak lak");
         for msg in ui.into_messages() {
             let _ = app.update(msg);
@@ -70,17 +72,28 @@ fn unikey_vietnamese_search_reply_reaction_sticker_and_group_management() {
     }
     {
         let mut ui = build_simulator(&app);
-        assert!(ui.find("👥 Đắk Lắk Coffee & Roastery").is_ok());
-        assert!(ui.find("📌 Nguyễn Thị Minh Ánh").is_err());
+        assert!(ui.find("Đắk Lắk Coffee & Roastery").is_ok());
+        assert!(ui.find("Cloud của tôi").is_err());
+        assert!(ui.find("Gia Đình Yêu Thương").is_err());
     }
     let _ = app.update(Message::ClearSearch);
 
-    // 2. Bật trả lời trích dẫn (Reply), gõ tiếng Việt UniKey (Backspace + NFC + NFD + Shift+Enter) và gửi bằng Enter
+    // 2. Chuyển qua tab Danh bạ & lối tắt Cloud của tôi trên thanh Nav Rail
+    let _ = app.update(Message::SetPrimaryNav(PrimaryNav::Contacts));
+    {
+        let mut ui = build_simulator(&app);
+        assert!(ui.find("Danh sách bạn bè (2)").is_ok());
+    }
+    let _ = app.update(Message::OpenMyCloud);
+    assert_eq!(app.active_thread_id.as_deref(), Some("dm-my-cloud"));
+    let _ = app.update(Message::SelectThread("grp-k68".into()));
+
+    // 3. Bật trả lời trích dẫn (Reply), gõ tiếng Việt (Backspace + NFC + NFD + Shift+Enter) và gửi bằng Enter
     let first_quote = deplao_core::QuotedMessage {
         msg_id: "k68-msg-102".into(),
         sender_id: "u-quan".into(),
         sender_name: "Đỗ Minh Quân".into(),
-        snippet: "[Tệp] Kien_Truc_Zalo_Rust_Iced_v2.pdf".into(),
+        snippet: "[Tệp] Ke_Hoach_Ra_Mat_San_Pham_Q4.pdf".into(),
     };
     let _ = app.update(Message::StartReply(first_quote));
 
@@ -154,13 +167,20 @@ fn unikey_vietnamese_search_reply_reaction_sticker_and_group_management() {
         );
     }
 
-    // 3. Thả Reaction & Gửi Sticker
+    // 4. Mở bảng chọn 6 cảm xúc nổi trên tin nhắn, thả Reaction & gửi Sticker
     let last_id = app.messages.back().unwrap().id.clone();
+    let _ = app.update(Message::ToggleReactionPicker(last_id.clone()));
+    assert_eq!(
+        app.active_reaction_picker_msg_id.as_deref(),
+        Some(last_id.as_str())
+    );
     let _ = app.update(Message::ReactToMessage {
         thread_id: "grp-k68".into(),
         msg_id: last_id,
         reaction: ZaloReaction::Heart,
     });
+    assert!(app.active_reaction_picker_msg_id.is_none());
+
     let sticker = builtin_sticker_packs()[0].stickers[0].clone();
     let _ = app.update(Message::SendStickerNow(sticker));
     assert!(
@@ -169,7 +189,7 @@ fn unikey_vietnamese_search_reply_reaction_sticker_and_group_management() {
             .is_some_and(|m| matches!(m.content, deplao_core::MessageContent::Sticker(_)))
     );
 
-    // 4. Mở Drawer Quản lý Nhóm, bổ nhiệm Phó nhóm & tạo Nhóm mới
+    // 5. Mở cột Thông tin hội thoại, bổ nhiệm Phó nhóm & tạo Nhóm mới
     let _ = app.update(Message::ToggleGroupDrawer);
     assert!(app.show_group_drawer);
     let _ = app.update(Message::SetGroupRole {
@@ -180,13 +200,13 @@ fn unikey_vietnamese_search_reply_reaction_sticker_and_group_management() {
 
     let _ = app.update(Message::OpenCreateGroupModal);
     let _ = app.update(Message::CreateGroupNameChanged(
-        "Team Rust Core Hà Nội".into(),
+        "Ban Tổ Chức Sự Kiện Mùa Thu".into(),
     ));
     let _ = app.update(Message::ConfirmCreateGroup);
-    assert_eq!(app.threads[0].name, "Team Rust Core Hà Nội");
+    assert_eq!(app.threads[0].name, "Ban Tổ Chức Sự Kiện Mùa Thu");
 }
 
-/// Bài test kiêm Trình xuất bộ ảnh chụp màn hình tất cả Usecases + Video GIF Demo luồng hoạt động
+/// Bài test kiêm trình chụp ảnh màn hình toàn bộ Usecases chuẩn Zalo PC + xuất ảnh động GIF Demo
 /// khi truyền biến môi trường `DEPLAO_SHOWCASE_DIR`.
 #[test]
 fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
@@ -198,61 +218,63 @@ fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
 
     let mut gif_frames: Vec<(String, Vec<u8>, u32, u32)> = Vec::new();
 
-    // Helper chụp 1 màn hình ra PNG + đẩy vào danh sách frame quay demo GIF
     let mut capture_step = |step_slug: &str, app: &DepLaoApp| {
         let mut sim = build_simulator(app);
         let theme = app.theme();
         let snap = sim.snapshot(&theme).expect("Render snapshot thành công");
         let target_base = out_dir.join(step_slug);
-        // Xóa file cũ nếu có để luôn ghi mới PNG
         let expected_png = out_dir.join(format!("{step_slug}-tiny-skia.png"));
         let _ = std::fs::remove_file(&expected_png);
         snap.matches_image(&target_base)
             .expect("Lưu ảnh chụp màn hình thành công");
 
         if let Ok(decoded) = image::open(&expected_png) {
-            let downscaled = decoded.resize(960, 618, image::imageops::FilterType::Triangle);
+            let downscaled = decoded.resize(960, 588, image::imageops::FilterType::Nearest);
             let rgba = downscaled.to_rgba8();
             let (w, h) = rgba.dimensions();
             gif_frames.push((step_slug.to_string(), rgba.into_raw(), w, h));
         }
     };
 
-    // --- Khung hình 01: Màn hình Đăng nhập QR Code ---
+    // --- 01: Màn hình Đăng nhập QR Code chuẩn Zalo PC ---
     let mut app = DepLaoApp::new();
     capture_step("01_qr_login_ready", &app);
 
-    // --- Khung hình 02: Đã quét mã QR trên điện thoại - Chờ bấm Xác nhận ---
+    // --- 02: Đã quét mã QR trên điện thoại - Chờ xác nhận ---
     let _ = app.update(Message::SimulateQrStep);
     capture_step("02_qr_scanned_confirm", &app);
 
-    // --- Khung hình 03: Giao diện Chat Chính (Bong bóng đa phương tiện, Tin ghim, Phân trang SQLite 60 tin) ---
+    // --- 03: Giao diện Chat Chính 3 Cột chuẩn Zalo PC (Nav Rail + Danh sách + Khung Chat) ---
     let _ = app.update(Message::SimulateQrStep);
     capture_step("03_main_chat_overview", &app);
 
-    // --- Khung hình 04: Tìm kiếm Tiếng Việt không dấu ("dak lak") & Bộ lọc Sidebar ---
+    // --- 04: Tìm kiếm Tiếng Việt không dấu ("dak lak") ---
     let _ = app.update(Message::SearchChanged("dak lak".into()));
     capture_step("04_vietnamese_search_filter", &app);
     let _ = app.update(Message::ClearSearch);
 
-    // --- Khung hình 05: Đang Trả lời trích dẫn (Reply) + Gợi ý nhắc tên @mention trong Nhóm ---
+    // --- 05: Trả lời trích dẫn (Reply) thanh dọc xanh + Gợi ý @mention thành viên ---
     let _ = app.update(Message::StartReply(deplao_core::QuotedMessage {
         msg_id: "k68-msg-102".into(),
         sender_id: "u-quan".into(),
         sender_name: "Đỗ Minh Quân".into(),
-        snippet: "[Tệp] Kien_Truc_Zalo_Rust_Iced_v2.pdf".into(),
+        snippet: "[Tệp] Ke_Hoach_Ra_Mat_San_Pham_Q4.pdf".into(),
     }));
     app.composer = iced::widget::text_editor::Content::with_text(
-        "Mình đã kiểm tra kiến trúc siêu nhẹ nhé @",
+        "Mình đã duyệt phương án truyền thông nhé @",
     );
     capture_step("05_reply_and_mention_autocomplete", &app);
 
-    // Chọn @Đỗ Minh Quân và gửi tin nhắn + Hiệu ứng đối phương đang gõ phím
+    // --- 06: Đã gửi tin + Mở bảng chọn 6 Cảm xúc nổi trên bong bóng + Chỉ báo đang soạn tin ---
     let _ = app.update(Message::InsertMention {
         uid: "u-quan".into(),
         display_name: "Đỗ Minh Quân".into(),
     });
     let _ = app.update(Message::SendComposerMessage);
+    if let Some(last_msg) = app.messages.back() {
+        let mid = last_msg.id.clone();
+        let _ = app.update(Message::ToggleReactionPicker(mid));
+    }
     let _ = app.update(Message::Backend(WorkerOutput::Event(
         BackendEvent::TypingUpdated {
             thread_id: "grp-k68".into(),
@@ -260,6 +282,7 @@ fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
         },
     )));
     capture_step("06_message_sent_and_typing_indicator", &app);
+    app.active_reaction_picker_msg_id = None;
     let _ = app.update(Message::Backend(WorkerOutput::Event(
         BackendEvent::TypingUpdated {
             thread_id: "grp-k68".into(),
@@ -267,19 +290,19 @@ fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
         },
     )));
 
-    // --- Khung hình 07: Khung chọn Sticker (Lazy Popover) ---
+    // --- 07: Khung chọn Nhãn dán Sticker ("Công Sở Vui Nhộn") ---
     let _ = app.update(Message::ToggleStickerPicker);
-    let _ = app.update(Message::SelectStickerPack(1)); // Gói "Dân Code Dép Lào"
+    let _ = app.update(Message::SelectStickerPack(1));
     capture_step("07_sticker_picker_popover", &app);
-    let rust_sticker = builtin_sticker_packs()[1].stickers[1].clone();
-    let _ = app.update(Message::SendStickerNow(rust_sticker));
+    let office_sticker = builtin_sticker_packs()[1].stickers[1].clone();
+    let _ = app.update(Message::SendStickerNow(office_sticker));
 
-    // --- Khung hình 08: Cột Thông tin Nhóm (Group Info Drawer: Phân quyền Trưởng/Phó nhóm) ---
+    // --- 08: Bố cục đủ 4 Vùng Zalo PC: Mở cột Thông tin hội thoại (4 nút tròn nhanh + Thành viên) ---
     let _ = app.update(Message::ToggleGroupDrawer);
     let _ = app.update(Message::SetDrawerTab(DrawerTab::Members));
     capture_step("08_group_drawer_roles", &app);
 
-    // --- Khung hình 09: Trình xem ảnh lớn Lightbox ngay trong cửa sổ ---
+    // --- 09: Trình xem ảnh lớn Lightbox ngay trong cửa sổ ---
     let sample_photo = app
         .messages
         .iter()
@@ -292,31 +315,33 @@ fn generate_full_usecase_screenshots_and_demo_recording_if_requested() {
     capture_step("09_photo_lightbox_viewer", &app);
     let _ = app.update(Message::CloseModals);
 
-    // --- Khung hình 10: Hộp thoại Tạo Nhóm Mới ---
+    // --- 10: Hộp thoại Tạo Nhóm chuẩn Zalo PC ---
     let _ = app.update(Message::OpenCreateGroupModal);
     let _ = app.update(Message::CreateGroupNameChanged(
-        "Nhóm Phát Triển Rust Hệ Thống".into(),
+        "Ban Tổ Chức Sự Kiện Quý 4".into(),
     ));
     capture_step("10_create_group_modal", &app);
     let _ = app.update(Message::ConfirmCreateGroup);
 
-    // --- Khung hình 11: Cảnh báo Mở Trùng Phiên Zalo Web (Session Conflict Safety) ---
+    // --- 11: Danh bạ Zalo bên trái + Cảnh báo mở trùng phiên trên trình duyệt khác ---
     let _ = app.update(Message::SetSidebarFilter(SidebarFilter::All));
+    let _ = app.update(Message::SetPrimaryNav(PrimaryNav::Contacts));
     let _ = app.update(Message::SimulateSessionConflict);
     capture_step("11_session_conflict_protection", &app);
     let _ = app.update(Message::ReconnectAfterConflict);
+    let _ = app.update(Message::DismissBanner);
 
-    // --- Khung hình 12: Trò chuyện 1-1 & Tệp Đính Kèm (File Card + Lưu tệp + Dán Ảnh Clipboard) ---
-    let _ = app.update(Message::ToggleGroupDrawer); // Đóng Drawer để xem khung 2 cột thoáng
+    // --- 12: Trò chuyện 1-1, Thẻ File XLSX đã tải, Dán Ảnh Chụp Màn Hình & Kho Ảnh/File bên phải ---
     let _ = app.update(Message::SelectThread("dm-quoc-bao".into()));
     let _ = app.update(Message::DownloadFileAttachment {
         thread_id: "dm-quoc-bao".into(),
         msg_id: "bao-1".into(),
     });
     let _ = app.update(Message::PasteClipboardAttachment);
+    let _ = app.update(Message::SetDrawerTab(DrawerTab::Media));
     capture_step("12_file_and_clipboard_attachment", &app);
 
-    // Xuất bản ghi hình động (Animated GIF Demo Recording) trực tiếp bằng GifEncoder của Rust!
+    // Xuất bản ghi hình động (Animated GIF Demo Recording)
     let gif_path = out_dir.join("demo_full_flow.gif");
     if let Ok(gif_file) = File::create(&gif_path) {
         let mut encoder = GifEncoder::new_with_speed(gif_file, 30);

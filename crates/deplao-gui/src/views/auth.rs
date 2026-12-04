@@ -1,44 +1,145 @@
 use deplao_core::{AuthState, BackendMode};
 use iced::widget::text::LineHeight;
-use iced::widget::{Space, button, column, container, image, qr_code, row, rule, text, text_input};
-use iced::{Alignment, ContentFit, Element, Fill};
+use iced::widget::{Space, button, column, container, image, qr_code, row, text, text_input};
+use iced::{Alignment, Color, ContentFit, Element, Fill};
 
-use crate::app::{DepLaoApp, Message};
+use crate::app::{AuthTab, DepLaoApp, Message};
+use crate::icons::{UiIcon, icon};
 use crate::theme::{self, colors};
 
 pub fn view_auth_screen(app: &DepLaoApp) -> Element<'_, Message> {
-    let mode_switcher = row![
-        button(text("Zalo Thật (QR Live)").size(13))
-            .padding([7, 14])
-            .style(theme::tab_pill_button(
-                app.backend_mode == BackendMode::ZaloWebLive
-            ))
-            .on_press(Message::SwitchBackendMode(BackendMode::ZaloWebLive)),
-        button(text("Giả lập (Mock Demo)").size(13))
-            .padding([7, 14])
-            .style(theme::tab_pill_button(
-                app.backend_mode == BackendMode::MockDemo
-            ))
-            .on_press(Message::SwitchBackendMode(BackendMode::MockDemo)),
+    let brand_header = column![
+        text("Zalo").size(36).color(colors::ACCENT_ZALO),
+        text("Đăng nhập tài khoản Zalo để kết nối với ứng dụng Zalo PC")
+            .size(13.5)
+            .color(colors::TEXT_SECONDARY)
+            .line_height(LineHeight::Relative(1.4)),
     ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    .spacing(6)
+    .align_x(Alignment::Center);
 
-    let qr_body: Element<'_, Message> = match &app.auth_state {
+    let login_tabs = row![
+        column![
+            button(
+                container(text("VỚI MÃ QR").size(12.5))
+                    .width(Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([10, 0])
+            .style(theme::underline_tab_button(app.auth_tab == AuthTab::QrCode))
+            .on_press(Message::SetAuthTab(AuthTab::QrCode)),
+            container(Space::new().height(2))
+                .width(Fill)
+                .style(theme::underline_indicator(app.auth_tab == AuthTab::QrCode)),
+        ]
+        .width(Fill),
+        column![
+            button(
+                container(text("PHIÊN ĐĂNG NHẬP").size(12.5))
+                    .width(Fill)
+                    .align_x(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([10, 0])
+            .style(theme::underline_tab_button(
+                app.auth_tab == AuthTab::SessionToken
+            ))
+            .on_press(Message::SetAuthTab(AuthTab::SessionToken)),
+            container(Space::new().height(2))
+                .width(Fill)
+                .style(theme::underline_indicator(
+                    app.auth_tab == AuthTab::SessionToken
+                )),
+        ]
+        .width(Fill),
+    ]
+    .width(Fill);
+
+    let tab_content: Element<'_, Message> = match app.auth_tab {
+        AuthTab::QrCode => view_qr_tab_body(app),
+        AuthTab::SessionToken => view_session_token_body(app),
+    };
+
+    let mode_switch_bar = if app.backend_mode == BackendMode::MockDemo {
+        row![
+            text("Đang ở chế độ trải nghiệm dữ liệu mẫu •")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+            button(
+                text("Kết nối tài khoản Zalo thật")
+                    .size(12)
+                    .color(colors::ACCENT_LIGHT),
+            )
+            .padding([2, 6])
+            .style(theme::ghost_action_button)
+            .on_press(Message::SwitchBackendMode(BackendMode::ZaloWebLive)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            text("Đang kết nối máy chủ Zalo •")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+            button(
+                text("Dùng thử với dữ liệu mẫu")
+                    .size(12)
+                    .color(colors::ACCENT_LIGHT),
+            )
+            .padding([2, 6])
+            .style(theme::ghost_action_button)
+            .on_press(Message::SwitchBackendMode(BackendMode::MockDemo)),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+    };
+
+    let login_card = container(
+        column![login_tabs, tab_content]
+            .spacing(20)
+            .padding([8, 28])
+            .align_x(Alignment::Center),
+    )
+    .padding([8, 0])
+    .width(420)
+    .style(theme::elevated_card_container);
+
+    container(
+        column![
+            Space::new().height(Fill),
+            column![brand_header, login_card, mode_switch_bar]
+                .spacing(18)
+                .align_x(Alignment::Center),
+            Space::new().height(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::Center),
+    )
+    .width(Fill)
+    .height(Fill)
+    .style(theme::chat_area_container)
+    .into()
+}
+
+fn view_qr_tab_body(app: &DepLaoApp) -> Element<'_, Message> {
+    match &app.auth_state {
         AuthState::Unauthenticated | AuthState::LoadingQr => container(
             column![
-                text("⏳ Đang khởi tạo mã QR đăng nhập...")
+                icon(UiIcon::Refresh, 28.0, colors::ACCENT_LIGHT),
+                text("Đang tải mã QR đăng nhập...")
                     .size(14)
+                    .color(colors::TEXT_PRIMARY),
+                text("Vui lòng đợi trong giây lát")
+                    .size(12.5)
                     .color(colors::TEXT_SECONDARY),
-                text("Kết nối bảo mật TLS (rustls) • Tiêu thụ siêu ít RAM")
-                    .size(12)
-                    .color(colors::TEXT_MUTED),
             ]
-            .spacing(8)
+            .spacing(10)
             .align_x(Alignment::Center),
         )
-        .padding([72, 24])
-        .width(240)
+        .padding([64, 24])
+        .width(248)
         .align_x(Alignment::Center)
         .style(theme::card_container)
         .into(),
@@ -52,38 +153,45 @@ pub fn view_auth_screen(app: &DepLaoApp) -> Element<'_, Message> {
                 let handle = image::Handle::from_bytes(png_bytes.clone());
                 container(
                     image(handle)
-                        .width(210)
-                        .height(210)
+                        .width(212)
+                        .height(212)
                         .content_fit(ContentFit::Contain),
                 )
-                .padding(12)
+                .padding(14)
                 .style(theme::qr_white_frame)
                 .into()
             } else if let Some(qr_data) = &app.cached_qr_widget_data {
-                container(qr_code(qr_data).total_size(210))
-                    .padding(12)
+                container(qr_code(qr_data).total_size(212))
+                    .padding(14)
                     .style(theme::qr_white_frame)
                     .into()
             } else {
                 container(text("Mã QR sẵn sàng").size(14))
-                    .padding(40)
+                    .padding(44)
                     .style(theme::qr_white_frame)
                     .into()
             };
 
             let mut actions = row![
-                button(text("🔄 Làm mới mã QR").size(12.5))
-                    .padding([7, 14])
-                    .style(theme::subtle_button)
-                    .on_press(Message::RefreshQrCode),
+                button(
+                    row![
+                        icon(UiIcon::Refresh, 15.0, colors::TEXT_PRIMARY),
+                        text("Làm mới mã").size(12.5),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 14])
+                .style(theme::subtle_button)
+                .on_press(Message::RefreshQrCode),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
 
             if app.backend_mode == BackendMode::MockDemo {
                 actions = actions.push(
-                    button(text("📱 Mô phỏng Quét QR").size(12.5))
-                        .padding([7, 14])
+                    button(text("Quét mã QR (Trải nghiệm)").size(12.5))
+                        .padding([8, 16])
                         .style(theme::primary_button)
                         .on_press(Message::SimulateQrStep),
                 );
@@ -91,174 +199,161 @@ pub fn view_auth_screen(app: &DepLaoApp) -> Element<'_, Message> {
 
             column![
                 qr_visual,
-                text(format!(
-                    "Mở ứng dụng Zalo trên điện thoại và quét mã QR • Còn {}s",
-                    remaining_secs
-                ))
-                .size(12.5)
-                .color(colors::TEXT_SECONDARY)
-                .line_height(LineHeight::Relative(1.4)),
+                text("Sử dụng ứng dụng Zalo để quét mã QR")
+                    .size(14)
+                    .color(colors::TEXT_PRIMARY),
+                text(format!("Mã tự động làm mới sau {remaining_secs} giây"))
+                    .size(12)
+                    .color(colors::TEXT_MUTED),
                 actions,
+                Space::new().height(8),
             ]
-            .spacing(12)
+            .spacing(10)
             .align_x(Alignment::Center)
             .into()
         }
 
         AuthState::QrScanned { scanner_name, .. } => {
             let mut col = column![
-                container(
-                    text("📲")
-                        .size(36),
-                )
-                .padding([16, 22])
-                .style(theme::avatar_circle(0x16A34A, 40.0)),
-                text(format!("Đã quét bởi {scanner_name}"))
-                    .size(16)
+                container(text("NS").size(20).color(Color::WHITE))
+                    .width(64)
+                    .height(64)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::avatar_circle(0x0068FF, 32.0)),
+                text(scanner_name).size(17).color(colors::TEXT_PRIMARY),
+                text("Đã quét mã QR thành công")
+                    .size(13.5)
                     .color(colors::SUCCESS),
-                text("Vui lòng bấm nút \"Đăng nhập\" trên điện thoại để hoàn tất xác thực")
-                    .size(13)
+                text("Vui lòng bấm \"Đăng nhập\" trên điện thoại Zalo của bạn để tiếp tục")
+                    .size(12.5)
                     .color(colors::TEXT_SECONDARY)
-                    .line_height(LineHeight::Relative(1.4)),
+                    .line_height(LineHeight::Relative(1.45)),
             ]
             .spacing(10)
             .align_x(Alignment::Center);
 
             if app.backend_mode == BackendMode::MockDemo {
                 col = col.push(
-                    button(text("✅ Xác nhận trên điện thoại (Demo)").size(13))
-                        .padding([9, 18])
+                    button(text("Xác nhận đăng nhập").size(13))
+                        .padding([9, 22])
                         .style(theme::primary_button)
                         .on_press(Message::SimulateQrStep),
                 );
             }
 
+            col = col.push(
+                button(
+                    text("Quay lại mã QR")
+                        .size(12)
+                        .color(colors::TEXT_SECONDARY),
+                )
+                .padding([5, 12])
+                .style(theme::ghost_action_button)
+                .on_press(Message::RefreshQrCode),
+            );
+
             container(col)
-                .padding(24)
-                .width(340)
+                .padding([20, 16])
+                .width(Fill)
                 .align_x(Alignment::Center)
-                .style(theme::card_container)
                 .into()
         }
 
         AuthState::Error(err_msg) => container(
             column![
-                text("⚠ Không thể khởi tạo đăng nhập QR")
+                icon(UiIcon::AlertTriangle, 28.0, colors::DANGER),
+                text("Không thể tải mã QR đăng nhập")
                     .size(14.5)
-                    .color(colors::DANGER),
+                    .color(colors::TEXT_PRIMARY),
                 text(err_msg)
                     .size(12.5)
                     .color(colors::TEXT_SECONDARY)
                     .line_height(LineHeight::Relative(1.4)),
                 row![
-                    button(text("🔄 Thử lại QR").size(12.5))
-                        .padding([7, 14])
-                        .style(theme::primary_button)
-                        .on_press(Message::RefreshQrCode),
-                    button(text("Chuyển sang Mock Demo").size(12.5))
-                        .padding([7, 14])
+                    button(
+                        row![
+                            icon(UiIcon::Refresh, 15.0, Color::WHITE),
+                            text("Thử lại").size(12.5),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 16])
+                    .style(theme::primary_button)
+                    .on_press(Message::RefreshQrCode),
+                    button(text("Xem bản trải nghiệm").size(12.5))
+                        .padding([8, 14])
                         .style(theme::subtle_button)
                         .on_press(Message::SwitchBackendMode(BackendMode::MockDemo)),
                 ]
                 .spacing(8),
+                Space::new().height(8),
             ]
             .spacing(10)
             .align_x(Alignment::Center),
         )
-        .padding(20)
-        .width(360)
-        .style(theme::card_container)
+        .padding([20, 12])
+        .width(Fill)
         .into(),
 
-        AuthState::Authenticated(_) => text("Đang vào giao diện chính...").size(14).into(),
-    };
+        AuthState::Authenticated(_) => text("Đang mở cuộc trò chuyện...").size(14).into(),
+    }
+}
 
-    let manual_toggle_label = if app.show_manual_cookie_login {
-        "▲ Ẩn đăng nhập nâng cao (Cookie + IMEI)"
-    } else {
-        "🔑 Đăng nhập nâng cao bằng Cookie + IMEI"
-    };
-
-    let mut card_col = column![
-        text("Dép Lào Desktop").size(24),
-        text("Zalo cá nhân siêu nhẹ viết thuần bằng Rust (iced + tokio)")
+fn view_session_token_body(app: &DepLaoApp) -> Element<'_, Message> {
+    column![
+        column![
+            text("Cookie phiên Zalo Web")
+                .size(12.5)
+                .color(colors::TEXT_SECONDARY),
+            text_input("Nhập zpw_sek=...", &app.manual_cookie_input)
+                .on_input(Message::ManualCookieChanged)
+                .padding([9, 12])
+                .size(13)
+                .style(theme::search_input_style),
+        ]
+        .spacing(5)
+        .width(Fill),
+        column![
+            text("Mã định danh thiết bị (IMEI)")
+                .size(12.5)
+                .color(colors::TEXT_SECONDARY),
+            text_input("Nhập chuỗi IMEI trình duyệt...", &app.manual_imei_input)
+                .on_input(Message::ManualImeiChanged)
+                .padding([9, 12])
+                .size(13)
+                .style(theme::search_input_style),
+        ]
+        .spacing(5)
+        .width(Fill),
+        column![
+            text("Khóa giải mã phiên (Tùy chọn)")
+                .size(12.5)
+                .color(colors::TEXT_SECONDARY),
+            text_input(
+                "Để trống để tự động đồng bộ sau khi đăng nhập",
+                &app.manual_enk_input
+            )
+            .on_input(Message::ManualEnkChanged)
+            .padding([9, 12])
             .size(13)
-            .color(colors::TEXT_SECONDARY),
-        mode_switcher,
-        rule::horizontal(1),
-        qr_body,
-        button(text(manual_toggle_label).size(12))
-            .padding([5, 10])
-            .style(theme::ghost_action_button)
-            .on_press(Message::ToggleManualCookieForm),
+            .style(theme::search_input_style),
+        ]
+        .spacing(5)
+        .width(Fill),
+        button(
+            container(text("Đăng nhập").size(13.5))
+                .width(Fill)
+                .align_x(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([10, 16])
+        .style(theme::primary_button)
+        .on_press(Message::SubmitManualCookieLogin),
+        Space::new().height(8),
     ]
     .spacing(12)
-    .align_x(Alignment::Center);
-
-    if app.show_manual_cookie_login {
-        card_col = card_col.push(
-            container(
-                column![
-                    text_input("Dán chuỗi Cookie (zpw_sek=...)", &app.manual_cookie_input)
-                        .on_input(Message::ManualCookieChanged)
-                        .padding([7, 10])
-                        .size(12.5)
-                        .style(theme::search_input_style),
-                    text_input("IMEI thiết bị (ví dụ uuid_...)", &app.manual_imei_input)
-                        .on_input(Message::ManualImeiChanged)
-                        .padding([7, 10])
-                        .size(12.5)
-                        .style(theme::search_input_style),
-                    text_input(
-                        "Khóa zpw_enk Base64 (tùy chọn, tự lấy qua getLoginInfo nếu để trống)",
-                        &app.manual_enk_input
-                    )
-                    .on_input(Message::ManualEnkChanged)
-                    .padding([7, 10])
-                    .size(12.5)
-                    .style(theme::search_input_style),
-                    button(text("Đăng nhập bằng Phiên có sẵn").size(12.5))
-                        .padding([8, 16])
-                        .style(theme::primary_button)
-                        .on_press(Message::SubmitManualCookieLogin),
-                ]
-                .spacing(8),
-            )
-            .padding(12)
-            .width(Fill)
-            .style(theme::card_container),
-        );
-    }
-
-    let ram_str = app.formatted_ram_label();
-    let footer_stats = row![
-        text(format!("RAM hiện tại: {ram_str}"))
-            .size(11.5)
-            .color(colors::SUCCESS),
-        text("•").size(11).color(colors::TEXT_MUTED),
-        text("Font hệ thống: Segoe UI • Tối ưu UniKey/EVKey")
-            .size(11.5)
-            .color(colors::TEXT_MUTED),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    let login_card = container(card_col.push(footer_stats))
-        .padding([24, 28])
-        .max_width(460)
-        .style(theme::elevated_card_container);
-
-    container(
-        column![
-            Space::new().height(Fill),
-            row![Space::new().width(Fill), login_card, Space::new().width(Fill)],
-            Space::new().height(Fill),
-        ]
-        .width(Fill)
-        .height(Fill),
-    )
     .width(Fill)
-    .height(Fill)
-    .style(theme::chat_area_container)
     .into()
 }

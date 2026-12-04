@@ -15,14 +15,13 @@ pub fn mock_self_profile() -> UserProfile {
     UserProfile {
         id: SELF_USER_ID.to_string(),
         display_name: "Nguyễn Công Sơn".to_string(),
-        status_text: "Đang chạy Zalo Rust siêu nhẹ trên Windows".to_string(),
-        avatar_color: 0x2563EB,
+        status_text: "Sẵn sàng trao đổi công việc".to_string(),
+        avatar_color: 0x0068FF,
         avatar_url: None,
     }
 }
 
-/// Khởi tạo bộ dữ liệu mẫu tiếng Việt phong phú vào SQLite (nếu kho đang trống).
-/// Riêng nhóm chính được tạo sẵn > 65 tin nhắn lịch sử để kiểm chứng phân trang SQLite (giữ trần 60 tin trên RAM).
+/// Khởi tạo bộ dữ liệu hội thoại Zalo đời thường tự nhiên vào SQLite (nếu kho đang trống).
 pub fn seed_mock_store_if_empty(store: &ChatStore) {
     if store
         .load_threads()
@@ -34,7 +33,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
 
     let base_ts: i64 = 1_764_830_000_000;
 
-    // 1. Nhóm chính: Nhóm Đồ Án Tốt Nghiệp K68 (đầy đủ tính năng: Ghim, Ảnh, File, Sticker, Reply, Reaction, Phân quyền)
+    // 1. Nhóm công việc chính: Team Thiết Kế Sản Phẩm Q4 ("grp-k68")
     let grp_k68_id = "grp-k68";
     let k68_members = vec![
         GroupMember {
@@ -42,7 +41,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
             display_name: "Nguyễn Công Sơn (Bạn)".into(),
             role: GroupRole::Owner,
             is_online: true,
-            avatar_color: 0x2563EB,
+            avatar_color: 0x0068FF,
         },
         GroupMember {
             id: "u-quan".into(),
@@ -74,12 +73,12 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         },
     ];
 
-    // Sinh 62 tin nhắn lịch sử cũ trước để tổng số tin > 60 (kiểm chứng nút Tải thêm từ SQLite)
+    // Tạo sẵn 62 tin nhắn trao đổi trước đó để hỗ trợ xem lịch sử tin nhắn cũ hơn
     for idx in 1..=62 {
         let sender_pair = match idx % 3 {
             0 => ("u-quan", "Đỗ Minh Quân", 0x10B981, false),
             1 => ("u-anh", "Nguyễn Thị Minh Ánh", 0xEC4899, false),
-            _ => (SELF_USER_ID, "Bạn", 0x2563EB, true),
+            _ => (SELF_USER_ID, "Bạn", 0x0068FF, true),
         };
         let hist_msg = ChatMessage {
             id: format!("k68-hist-{idx:03}"),
@@ -92,7 +91,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
             time_label: format!("Hôm qua {:02}:{:02}", 8 + (idx / 10), idx % 60),
             content: MessageContent::Text {
                 text: format!(
-                    "[Lịch sử Sprint #{idx}] Đã rà soát module tối ưu bộ nhớ và chuẩn hóa chuỗi tiếng Việt."
+                    "Đã cập nhật bản phác thảo hạng mục #{idx} cho chiến dịch ra mắt quý 4, mọi người xem góp ý nhé."
                 ),
                 mentions: Vec::new(),
             },
@@ -105,7 +104,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
 
     let rich_ts = base_ts + 10_000_000;
 
-    // Tin hệ thống ghim
+    // Tin hệ thống ghim lịch họp
     let sys_msg = ChatMessage {
         id: "k68-msg-101".into(),
         thread_id: grp_k68_id.into(),
@@ -117,7 +116,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         time_label: "08:30".into(),
         content: MessageContent::System(GroupSystemEvent::MessagePinned {
             actor: "Nguyễn Công Sơn".into(),
-            preview: "Lịch bảo vệ thử đồ án lúc 14:00 thứ Sáu tại phòng B1-302".into(),
+            preview: "Lịch họp duyệt thiết kế sản phẩm lúc 14:00 thứ Sáu tại phòng họp tầng 5".into(),
         }),
         quote: None,
         reactions: Vec::new(),
@@ -136,12 +135,12 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         timestamp_ms: rich_ts + 2_000,
         time_label: "08:35".into(),
         content: MessageContent::File(FileAttachment {
-            id: "file-arch-pdf".into(),
-            file_name: "Kien_Truc_Zalo_Rust_Iced_v2.pdf".into(),
+            id: "file-plan-pdf".into(),
+            file_name: "Ke_Hoach_Ra_Mat_San_Pham_Q4.pdf".into(),
             size_bytes: 2_485_760,
             extension: "PDF".into(),
             local_path: None,
-            remote_url: Some("https://files.example.local/arch.pdf".into()),
+            remote_url: Some("https://files.example.local/plan-q4.pdf".into()),
             transfer_state: FileTransferState::Ready,
         }),
         quote: None,
@@ -161,7 +160,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
     };
     let _ = store.upsert_message(&file_msg);
 
-    // Tin nhắn Hình ảnh (có thể click mở Lightbox xem ảnh lớn)
+    // Tin nhắn Hình ảnh (click mở trình xem ảnh lớn)
     let photo_png_1 = generate_artwork_png(480, 280, 0);
     let photo_png_2 = generate_artwork_png(480, 280, 1);
     let photo_msg = ChatMessage {
@@ -193,7 +192,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
                 },
             ],
             caption: Some(
-                "Gửi cả nhóm bộ ảnh nền Dark Mode mới chụp ở Đà Lạt — bấm vào ảnh để phóng to Lightbox nhé!"
+                "Gửi cả nhóm bộ ảnh khảo sát không gian sự kiện ở Đà Lạt cuối tuần vừa rồi nhé!"
                     .into(),
             ),
         },
@@ -231,12 +230,12 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         thread_id: grp_k68_id.into(),
         sender_id: SELF_USER_ID.into(),
         sender_name: "Bạn".into(),
-        sender_avatar_color: 0x2563EB,
+        sender_avatar_color: 0x0068FF,
         is_self: true,
         timestamp_ms: rich_ts + 5_000,
         time_label: "08:45".into(),
         content: MessageContent::Text {
-            text: "@All @Đỗ Minh Quân Bản build chính thức chạy siêu nhẹ (~8-15 MB RAM), hỗ trợ đầy đủ QR Login, Reply, Reaction, Sticker, Ảnh/File và Quản lý Nhóm!".into(),
+            text: "@All @Đỗ Minh Quân Mình đã xem xong tài liệu kế hoạch Q4 rồi nhé, bố cục rất rõ ràng. Chiều nay 14:00 cả nhóm họp chốt tiến độ nha!".into(),
             mentions: vec![
                 MentionSpan {
                     uid: "all".into(),
@@ -256,7 +255,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
             msg_id: "k68-msg-102".into(),
             sender_id: "u-quan".into(),
             sender_name: "Đỗ Minh Quân".into(),
-            snippet: "[Tệp] Kien_Truc_Zalo_Rust_Iced_v2.pdf".into(),
+            snippet: "[Tệp] Ke_Hoach_Ra_Mat_San_Pham_Q4.pdf".into(),
         }),
         reactions: vec![
             ReactionSummary {
@@ -276,15 +275,16 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
 
     let grp_k68_summary = ThreadSummary {
         id: grp_k68_id.into(),
-        name: "Nhóm Đồ Án Tốt Nghiệp K68".into(),
-        avatar_color: 0x2563EB,
+        name: "Team Thiết Kế Sản Phẩm Q4".into(),
+        avatar_color: 0x0068FF,
         avatar_url: None,
         kind: ThreadKind::Group {
             members: k68_members,
             my_role: GroupRole::Owner,
-            topic: Some("Phát triển Zalo Desktop cá nhân thuần Rust (iced + tokio)".into()),
+            topic: Some("Phối hợp thiết kế và ra mắt sản phẩm quý 4".into()),
         },
-        last_message_preview: "Bạn: @All @Đỗ Minh Quân Bản build chính thức chạy siêu nhẹ…".into(),
+        last_message_preview:
+            "Bạn: @All @Đỗ Minh Quân Mình đã xem xong tài liệu kế hoạch Q4 rồi nhé…".into(),
         last_time_label: "08:45".into(),
         last_timestamp_ms: rich_ts + 5_000,
         unread_count: 0,
@@ -294,13 +294,55 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         pinned_messages: vec![PinnedMessage {
             msg_id: "k68-msg-102".into(),
             sender_name: "Đỗ Minh Quân".into(),
-            preview: "Lịch bảo vệ thử đồ án lúc 14:00 thứ Sáu tại phòng B1-302".into(),
+            preview: "Lịch họp duyệt thiết kế sản phẩm lúc 14:00 thứ Sáu tại phòng họp tầng 5"
+                .into(),
             pinned_by: "Nguyễn Công Sơn".into(),
         }],
     };
     let _ = store.upsert_thread(&grp_k68_summary);
 
-    // 2. Hội thoại 1-1: Nguyễn Thị Minh Ánh
+    // 2. Cloud của tôi ("dm-my-cloud") - Ghim cố định giống Zalo PC
+    let cloud_id = "dm-my-cloud";
+    let cloud_msg = ChatMessage {
+        id: "cloud-1".into(),
+        thread_id: cloud_id.into(),
+        sender_id: SELF_USER_ID.into(),
+        sender_name: "Bạn".into(),
+        sender_avatar_color: 0x0EA5E9,
+        is_self: true,
+        timestamp_ms: rich_ts + 4_800,
+        time_label: "08:42".into(),
+        content: MessageContent::Text {
+            text: "Ghi chú cuộc họp thứ Sáu: Chuẩn bị slide ra mắt sản phẩm quý 4 và danh sách khách mời sự kiện."
+                .into(),
+            mentions: Vec::new(),
+        },
+        quote: None,
+        reactions: Vec::new(),
+        status: DeliveryStatus::Seen,
+    };
+    let _ = store.upsert_message(&cloud_msg);
+    let _ = store.upsert_thread(&ThreadSummary {
+        id: cloud_id.into(),
+        name: "Cloud của tôi".into(),
+        avatar_color: 0x0EA5E9,
+        avatar_url: None,
+        kind: ThreadKind::Direct {
+            peer_id: SELF_USER_ID.into(),
+            is_online: true,
+            last_seen_label: "Lưu trữ và đồng bộ dữ liệu giữa các thiết bị".into(),
+        },
+        last_message_preview: format!("Bạn: {}", cloud_msg.content.summary_text()),
+        last_time_label: "08:42".into(),
+        last_timestamp_ms: rich_ts + 4_800,
+        unread_count: 0,
+        is_pinned: true,
+        is_muted: false,
+        typing_users: Vec::new(),
+        pinned_messages: Vec::new(),
+    });
+
+    // 3. Hội thoại 1-1: Nguyễn Thị Minh Ánh
     let dm_anh_id = "dm-minh-anh";
     let dm_msg_1 = ChatMessage {
         id: "anh-1".into(),
@@ -312,7 +354,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         timestamp_ms: rich_ts + 4_200,
         time_label: "08:41".into(),
         content: MessageContent::Text {
-            text: "Tối nay nhớ thử quét QR và kiểm tra bộ gõ EVKey trên Windows 11 nhé cậu!".into(),
+            text: "Tối nay 7h hẹn cả nhóm đi ăn lẩu nấm ở Nguyễn Chí Thanh nhé cậu!".into(),
             mentions: Vec::new(),
         },
         quote: None,
@@ -340,7 +382,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         pinned_messages: Vec::new(),
     });
 
-    // 3. Hội thoại 1-1: Đặng Quốc Bảo (Tech Lead)
+    // 4. Hội thoại 1-1: Đặng Quốc Bảo
     let dm_bao_id = "dm-quoc-bao";
     let bao_msg = ChatMessage {
         id: "bao-1".into(),
@@ -352,8 +394,8 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         timestamp_ms: rich_ts + 3_100,
         time_label: "08:20".into(),
         content: MessageContent::File(FileAttachment {
-            id: "file-bench-xlsx".into(),
-            file_name: "Benchmark_RAM_Rust_vs_Electron_2026.xlsx".into(),
+            id: "file-budget-xlsx".into(),
+            file_name: "Bang_Du_Toan_Ngan_Sach_Truyen_Thong_Q4.xlsx".into(),
             size_bytes: 542_120,
             extension: "XLSX".into(),
             local_path: None,
@@ -367,7 +409,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
     let _ = store.upsert_message(&bao_msg);
     let _ = store.upsert_thread(&ThreadSummary {
         id: dm_bao_id.into(),
-        name: "Đặng Quốc Bảo (Tech Lead)".into(),
+        name: "Đặng Quốc Bảo".into(),
         avatar_color: 0xF59E0B,
         avatar_url: None,
         kind: ThreadKind::Direct {
@@ -385,19 +427,19 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         pinned_messages: Vec::new(),
     });
 
-    // 4. Nhóm Gia đình & 5. Đắk Lắk Coffee & 6. Cloud của tôi
+    // 5. Nhóm Gia đình Yêu Thương
     let grp_family_id = "grp-family";
     let fam_msg = ChatMessage {
         id: "fam-1".into(),
         thread_id: grp_family_id.into(),
         sender_id: "u-mom".into(),
-        sender_name: "Mẹ Yêu".into(),
+        sender_name: "Mẹ".into(),
         sender_avatar_color: 0xEF4444,
         is_self: false,
         timestamp_ms: rich_ts + 2_100,
         time_label: "07:50".into(),
         content: MessageContent::Text {
-            text: "Cuối tuần về nhà ăn phở bò Ước Lễ với chè bưởi nha các con ❤️".into(),
+            text: "Cuối tuần về nhà ăn cơm tối với bố mẹ nha các con ❤️".into(),
             mentions: Vec::new(),
         },
         quote: None,
@@ -411,14 +453,14 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
     let _ = store.upsert_message(&fam_msg);
     let _ = store.upsert_thread(&ThreadSummary {
         id: grp_family_id.into(),
-        name: "Gia Đình Nội Ngoại ❤️".into(),
+        name: "Gia Đình Yêu Thương".into(),
         avatar_color: 0xEF4444,
         avatar_url: None,
         kind: ThreadKind::Group {
             members: vec![
                 GroupMember {
                     id: "u-mom".into(),
-                    display_name: "Mẹ Yêu".into(),
+                    display_name: "Mẹ".into(),
                     role: GroupRole::Owner,
                     is_online: true,
                     avatar_color: 0xEF4444,
@@ -428,13 +470,13 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
                     display_name: "Nguyễn Công Sơn (Bạn)".into(),
                     role: GroupRole::Deputy,
                     is_online: true,
-                    avatar_color: 0x2563EB,
+                    avatar_color: 0x0068FF,
                 },
             ],
             my_role: GroupRole::Deputy,
             topic: Some("Góc sum họp gia đình".into()),
         },
-        last_message_preview: fam_msg.content.summary_text(),
+        last_message_preview: format!("Mẹ: {}", fam_msg.content.summary_text()),
         last_time_label: "07:50".into(),
         last_timestamp_ms: rich_ts + 2_100,
         unread_count: 0,
@@ -444,6 +486,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
         pinned_messages: Vec::new(),
     });
 
+    // 6. Nhóm Đắk Lắk Coffee & Roastery
     let grp_coffee_id = "grp-daklak";
     let coffee_photo = generate_artwork_png(440, 260, 2);
     let coffee_msg = ChatMessage {
@@ -464,7 +507,7 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
                 png_bytes: coffee_photo,
                 remote_url: None,
             }],
-            caption: Some("Mẻ rang Fine Robusta Đắk Lắk vừa ra lò thơm phức!".into()),
+            caption: Some("Mẻ rang Fine Robusta Đắk Lắk sáng nay vừa ra lò thơm phức!".into()),
         },
         quote: None,
         reactions: Vec::new(),
@@ -490,55 +533,15 @@ pub fn seed_mock_store_if_empty(store: &ChatStore) {
                     display_name: "Nguyễn Công Sơn (Bạn)".into(),
                     role: GroupRole::Member,
                     is_online: true,
-                    avatar_color: 0x2563EB,
+                    avatar_color: 0x0068FF,
                 },
             ],
             my_role: GroupRole::Member,
-            topic: Some("Chuyên cà phê đặc sản Tây Nguyên".into()),
+            topic: Some("Cộng đồng cà phê đặc sản Tây Nguyên".into()),
         },
         last_message_preview: coffee_msg.content.summary_text(),
         last_time_label: "Hôm qua".into(),
         last_timestamp_ms: rich_ts + 1_500,
-        unread_count: 0,
-        is_pinned: false,
-        is_muted: false,
-        typing_users: Vec::new(),
-        pinned_messages: Vec::new(),
-    });
-
-    let cloud_id = "dm-my-cloud";
-    let cloud_msg = ChatMessage {
-        id: "cloud-1".into(),
-        thread_id: cloud_id.into(),
-        sender_id: SELF_USER_ID.into(),
-        sender_name: "Bạn".into(),
-        sender_avatar_color: 0x0EA5E9,
-        is_self: true,
-        timestamp_ms: rich_ts + 900,
-        time_label: "Hôm qua".into(),
-        content: MessageContent::Text {
-            text: "Ghi chú nhanh: Phím tắt Ctrl+K tìm hội thoại, Ctrl+I bật/tắt Thông tin nhóm, Esc đóng hộp thoại."
-                .into(),
-            mentions: Vec::new(),
-        },
-        quote: None,
-        reactions: Vec::new(),
-        status: DeliveryStatus::Seen,
-    };
-    let _ = store.upsert_message(&cloud_msg);
-    let _ = store.upsert_thread(&ThreadSummary {
-        id: cloud_id.into(),
-        name: "Cloud của tôi ☁️".into(),
-        avatar_color: 0x0EA5E9,
-        avatar_url: None,
-        kind: ThreadKind::Direct {
-            peer_id: SELF_USER_ID.into(),
-            is_online: true,
-            last_seen_label: "Lưu trữ đồng bộ cá nhân".into(),
-        },
-        last_message_preview: cloud_msg.content.summary_text(),
-        last_time_label: "Hôm qua".into(),
-        last_timestamp_ms: rich_ts + 900,
         unread_count: 0,
         is_pinned: false,
         is_muted: false,

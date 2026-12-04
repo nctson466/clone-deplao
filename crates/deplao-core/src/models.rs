@@ -12,8 +12,8 @@ pub enum BackendMode {
 impl BackendMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ZaloWebLive => "Zalo Thật (QR Live)",
-            Self::MockDemo => "Giả lập (Mock Demo)",
+            Self::ZaloWebLive => "Tài khoản Zalo",
+            Self::MockDemo => "Trải nghiệm mẫu",
         }
     }
 }
@@ -33,11 +33,10 @@ impl ConnectionStatus {
     pub fn label(&self) -> String {
         match self {
             Self::Disconnected => "Ngoại tuyến".to_string(),
-            Self::Connecting => "Đang kết nối...".to_string(),
-            Self::ConnectedMock => "Trực tuyến (Mock)".to_string(),
-            Self::ConnectedZalo => "Trực tuyến (Zalo)".to_string(),
-            Self::Reconnecting { attempt } => format!("Đang kết nối lại (lần {attempt})..."),
-            Self::SessionConflict => "Trùng phiên Zalo Web".to_string(),
+            Self::Connecting => "Đang đồng bộ...".to_string(),
+            Self::ConnectedMock | Self::ConnectedZalo => "Đang hoạt động".to_string(),
+            Self::Reconnecting { attempt } => format!("Đang kết nối lại ({attempt})..."),
+            Self::SessionConflict => "Đăng nhập nơi khác".to_string(),
         }
     }
 }
@@ -83,8 +82,8 @@ pub enum GroupRole {
 impl GroupRole {
     pub fn badge_vi(self) -> &'static str {
         match self {
-            Self::Owner => "🔑 Trưởng nhóm",
-            Self::Deputy => "🛡️ Phó nhóm",
+            Self::Owner => "Trưởng nhóm",
+            Self::Deputy => "Phó nhóm",
             Self::Member => "Thành viên",
         }
     }
@@ -345,24 +344,27 @@ impl GroupSystemEvent {
     pub fn describe_vi(&self) -> String {
         match self {
             Self::MessagePinned { actor, preview } => {
-                format!("📌 {actor} đã ghim tin nhắn: \"{preview}\"")
+                format!("{actor} đã ghim tin nhắn: \"{preview}\"")
             }
-            Self::MessageUnpinned { actor } => format!("📌 {actor} đã bỏ ghim một tin nhắn"),
+            Self::MessageUnpinned { actor } => format!("{actor} đã bỏ ghim một tin nhắn"),
             Self::MemberAdded { actor, target } => {
-                format!("👋 {actor} đã thêm {target} vào nhóm")
+                format!("{actor} đã thêm {target} vào nhóm")
             }
             Self::MemberRemoved { actor, target } => {
-                format!("🚪 {actor} đã mời {target} rời khỏi nhóm")
+                format!("{actor} đã mời {target} rời khỏi nhóm")
             }
             Self::RoleChanged {
                 actor,
                 target,
                 new_role,
-            } => format!("🛡️ {actor} đã cập nhật vai trò của {target} thành {}", new_role.badge_vi()),
+            } => format!(
+                "{actor} đã cập nhật vai trò của {target} thành {}",
+                new_role.badge_vi()
+            ),
             Self::GroupCreated {
                 creator,
                 group_name,
-            } => format!("🎉 {creator} đã tạo nhóm \"{group_name}\""),
+            } => format!("{creator} đã tạo nhóm \"{group_name}\""),
         }
     }
 }
@@ -395,11 +397,11 @@ impl MessageContent {
                 }
             }
             Self::Photos { photos, caption } => match caption {
-                Some(cap) if !cap.is_empty() => format!("[{} Ảnh] {cap}", photos.len()),
-                _ => format!("[Hình ảnh ({})]", photos.len()),
+                Some(cap) if !cap.is_empty() => format!("[Hình ảnh] {cap}"),
+                _ => format!("[{} hình ảnh]", photos.len()),
             },
             Self::File(file) => format!("[Tệp] {}", file.file_name),
-            Self::Sticker(sticker) => format!("[Sticker] {} {}", sticker.emoji_art, sticker.label),
+            Self::Sticker(sticker) => format!("[Sticker] {}", sticker.label),
             Self::System(evt) => evt.describe_vi(),
         }
     }
@@ -417,11 +419,11 @@ pub enum DeliveryStatus {
 impl DeliveryStatus {
     pub fn label_vi(&self) -> &'static str {
         match self {
-            Self::Sending => "Đang gửi...",
+            Self::Sending => "Đang gửi",
             Self::Sent => "Đã gửi",
             Self::Delivered => "Đã nhận",
-            Self::Seen => "Đã xem ✓✓",
-            Self::Failed(_) => "Lỗi gửi ⚠",
+            Self::Seen => "Đã xem",
+            Self::Failed(_) => "Chưa gửi được",
         }
     }
 }
@@ -442,7 +444,7 @@ pub struct ChatMessage {
     pub status: DeliveryStatus,
 }
 
-/// Danh mục các gói Sticker tích hợp nhẹ (chỉ tải metadata khi người dùng bấm mở khung Sticker).
+/// Danh mục các bộ nhãn dán Sticker Zalo thân thuộc hàng ngày.
 pub fn builtin_sticker_packs() -> Vec<StickerPack> {
     vec![
         StickerPack {
@@ -499,7 +501,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                     sticker_id: 1006,
                     cate_id: 101,
                     pack_name: "Mèo Ami Bụng Bự".into(),
-                    label: "Tuyệt vời 10 điểm".into(),
+                    label: "Tuyệt vời luôn".into(),
                     emoji_art: "🐱💯".into(),
                     accent_color: 0x10B981,
                     sprite_url: None,
@@ -508,23 +510,23 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
         },
         StickerPack {
             cate_id: 102,
-            name: "Dân Code Dép Lào".into(),
-            icon_emoji: "🦀".into(),
+            name: "Công Sở Vui Nhộn".into(),
+            icon_emoji: "💼".into(),
             stickers: vec![
                 StickerItem {
                     sticker_id: 2001,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "Code Rust 7MB RAM!".into(),
-                    emoji_art: "🦀⚡".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Cà phê sáng nào!".into(),
+                    emoji_art: "☕✨".into(),
                     accent_color: 0xF97316,
                     sprite_url: None,
                 },
                 StickerItem {
                     sticker_id: 2002,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "Lên Production thôi".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Triển khai ngay!".into(),
                     emoji_art: "🚀✅".into(),
                     accent_color: 0x22C55E,
                     sprite_url: None,
@@ -532,26 +534,26 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                 StickerItem {
                     sticker_id: 2003,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "Đợi fix bug xíu...".into(),
-                    emoji_art: "🛠️😅".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Đợi mình xíu nha".into(),
+                    emoji_art: "📝😅".into(),
                     accent_color: 0xEAB308,
                     sprite_url: None,
                 },
                 StickerItem {
                     sticker_id: 2004,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "Cà phê sáng chưa?".into(),
-                    emoji_art: "☕✨".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Đồng ý hai tay!".into(),
+                    emoji_art: "🙌✨".into(),
                     accent_color: 0xA855F7,
                     sprite_url: None,
                 },
                 StickerItem {
                     sticker_id: 2005,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "LGTM Merge luôn!".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Hoàn thành xuất sắc".into(),
                     emoji_art: "👍🎉".into(),
                     accent_color: 0x06B6D4,
                     sprite_url: None,
@@ -559,8 +561,8 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                 StickerItem {
                     sticker_id: 2006,
                     cate_id: 102,
-                    pack_name: "Dân Code Dép Lào".into(),
-                    label: "Deadline dí sát nút".into(),
+                    pack_name: "Công Sở Vui Nhộn".into(),
+                    label: "Kịp tiến độ rồi!".into(),
                     emoji_art: "⏰🏃".into(),
                     accent_color: 0xEF4444,
                     sprite_url: None,
@@ -569,13 +571,13 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
         },
         StickerPack {
             cate_id: 103,
-            name: "Vịt Vàng Vui Vẻ".into(),
+            name: "Vịt Vàng Đáng Yêu".into(),
             icon_emoji: "🐥".into(),
             stickers: vec![
                 StickerItem {
                     sticker_id: 3001,
                     cate_id: 103,
-                    pack_name: "Vịt Vàng Vui Vẻ".into(),
+                    pack_name: "Vịt Vàng Đáng Yêu".into(),
                     label: "Okela bạn ơi!".into(),
                     emoji_art: "🐥👌".into(),
                     accent_color: 0xFACC15,
@@ -584,7 +586,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                 StickerItem {
                     sticker_id: 3002,
                     cate_id: 103,
-                    pack_name: "Vịt Vàng Vui Vẻ".into(),
+                    pack_name: "Vịt Vàng Đáng Yêu".into(),
                     label: "Cười xỉu haha".into(),
                     emoji_art: "🐥🤣".into(),
                     accent_color: 0xFB923C,
@@ -593,7 +595,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                 StickerItem {
                     sticker_id: 3003,
                     cate_id: 103,
-                    pack_name: "Vịt Vàng Vui Vẻ".into(),
+                    pack_name: "Vịt Vàng Đáng Yêu".into(),
                     label: "Thả tim ngập tràn".into(),
                     emoji_art: "🐥❤️".into(),
                     accent_color: 0xF43F5E,
@@ -602,7 +604,7 @@ pub fn builtin_sticker_packs() -> Vec<StickerPack> {
                 StickerItem {
                     sticker_id: 3004,
                     cate_id: 103,
-                    pack_name: "Vịt Vàng Vui Vẻ".into(),
+                    pack_name: "Vịt Vàng Đáng Yêu".into(),
                     label: "Đi ăn lẩu không?".into(),
                     emoji_art: "🐥🍲".into(),
                     accent_color: 0x14B8A6,

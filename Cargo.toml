@@ -87,10 +87,9 @@ base64 = "0.22"
 flate2 = "1.1"
 uuid = { version = "1", features = ["v4"] }
 
-# Desktop Integration (Clipboard, File Dialog, Memory Stats, Diagnostics)
+# Desktop Integration (Clipboard, File Dialog, Diagnostics)
 arboard = "3.7"
 rfd = "0.18"
-memory-stats = "1.2"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
